@@ -1,0 +1,34 @@
+{
+  "id": "template_xpath_html",
+  "name": "示例模板：Kazumi 风格 XPath 源",
+  "version": "1.0.0",
+  "apiLevel": 1,
+  "engine": "xpath",
+  "categories": ["anime", "tv", "movie"],
+  "author": "LuminaPlay",
+  "description": "声明式 HTML XPath 规则模板（占位地址，参考 docs/PLUGIN_SPEC.md 自定义编写）",
+  "baseUrl": "https://example.com",
+  "enabled": false,
+  "priority": 110,
+  "headers": {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+  },
+  "playHeaders": {
+    "Referer": "https://example.com/",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+  },
+  "config": {
+    "searchUrl": "https://example.com/search?wd=@keyword",
+    "searchMethod": "GET",
+    "searchList": "//div[@class='video-card']",
+    "searchTitle": ".//h3/text()",
+    "searchLink": ".//a/@href",
+    "searchPoster": ".//img/@src",
+    "routeNames": "//ul[@class='route-tabs']/li/text()",
+    "chapterRoads": "//div[@class='episode-list']",
+    "chapterItems": ".//a",
+    "chapterTitle": "./text()",
+    "chapterLink": "./@href",
+    "playUrlRegex": "(https?://[^\"'\\s]+\\.(?:m3u8|mp4)[^\"'\\s]*)"
+  }
+}

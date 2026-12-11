@@ -1,0 +1,117 @@
+{
+  "id": "open_cinema_cc",
+  "name": "开源影院（CC公共版权 · 开箱可播）",
+  "version": "1.0.0",
+  "apiLevel": 1,
+  "engine": "static_catalog",
+  "categories": ["movie", "anime", "tv"],
+  "author": "LuminaPlay",
+  "description": "内置 100% 合法开源电影（Blender CC-BY）与 Apple 官方多音轨 HLS 测试流，搜「大雄兔」「辛特尔」「Apple」或「开源」即可直接体验完整播片与续播",
+  "baseUrl": "https://test-streams.mux.dev",
+  "enabled": true,
+  "priority": 50,
+  "headers": {},
+  "playHeaders": {
+    "User-Agent": "LuminaPlay/1.0"
+  },
+  "config": {
+    "items": [
+      {
+        "id": "open_bbb",
+        "title": "大雄兔 (Big Buck Bunny)",
+        "aliases": ["big buck bunny", "bunny", "大雄兔", "blender", "开源", "测试", "hls"],
+        "year": "2008",
+        "remarks": "CC-BY 1080P HLS · 双线路",
+        "routes": [
+          {
+            "name": "HLS 自适应超清",
+            "episodes": [
+              {
+                "index": 1,
+                "id": "bbb_hls_full",
+                "title": "第1集 · 正片(HLS)",
+                "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                "quality": "1080P"
+              },
+              {
+                "index": 2,
+                "id": "bbb_mp4_trailer",
+                "title": "第2集 · 预告片(MP4)",
+                "url": "https://media.w3.org/2010/05/bunny/trailer.mp4",
+                "quality": "720P"
+              }
+            ]
+          },
+          {
+            "name": "W3C MP4 备用线",
+            "episodes": [
+              {
+                "index": 1,
+                "id": "bbb_mp4_1",
+                "title": "第1集 · 预告片(MP4)",
+                "url": "https://media.w3.org/2010/05/bunny/trailer.mp4",
+                "quality": "720P"
+              },
+              {
+                "index": 2,
+                "id": "bbb_sintel_2",
+                "title": "第2集 · 辛特尔彩蛋(MP4)",
+                "url": "https://media.w3.org/2010/05/sintel/trailer.mp4",
+                "quality": "720P"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "open_sintel",
+        "title": "辛特尔 (Sintel)",
+        "aliases": ["sintel", "辛特尔", "blender", "开源", "电影"],
+        "year": "2010",
+        "remarks": "CC-BY Blender 奇幻动画短片",
+        "routes": [
+          {
+            "name": "W3C MP4 直连",
+            "episodes": [
+              {
+                "index": 1,
+                "id": "sintel_trailer",
+                "title": "第1集 · 预告片",
+                "url": "https://media.w3.org/2010/05/sintel/trailer.mp4",
+                "quality": "720P"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "open_apple_bipbop",
+        "title": "Apple 多音轨字幕测试流 (fMP4 HLS)",
+        "aliases": ["apple", "bipbop", "多音轨", "字幕", "测试", "hls", "开源"],
+        "year": "2024",
+        "remarks": "官方多码率 / 多音轨 / 多字幕流",
+        "routes": [
+          {
+            "name": "Apple 官方 CDN",
+            "episodes": [
+              {
+                "index": 1,
+                "id": "apple_fmp4_master",
+                "title": "第1集 · 多音轨字幕流",
+                "url": "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8",
+                "quality": "1080P"
+              },
+              {
+                "index": 2,
+                "id": "apple_16x9_variant",
+                "title": "第2集 · 16:9 高清流",
+                "url": "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8",
+                "quality": "1080P"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

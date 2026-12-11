@@ -1,0 +1,24 @@
+{
+  "id": "template_cms_json",
+  "name": "示例模板：标准 CMS JSON 源",
+  "version": "1.0.0",
+  "apiLevel": 1,
+  "engine": "cms_json",
+  "categories": ["movie", "tv", "anime", "variety"],
+  "author": "LuminaPlay",
+  "description": "标准苹果 CMS v10 JSON 接口规则模板（占位地址，请按需复制修改或导入自己的规则仓库）",
+  "baseUrl": "https://example.com/api.php/provide/vod/",
+  "enabled": false,
+  "priority": 100,
+  "headers": {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+  },
+  "playHeaders": {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+  },
+  "config": {
+    "searchPath": "?ac=detail&wd=@keyword",
+    "detailPath": "?ac=detail&ids=@id",
+    "preferredRoutes": ["m3u8", "mp4"]
+  }
+}
