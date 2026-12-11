@@ -45,6 +45,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Ensure unzip is available for flutter-action on Windows runner
+        shell: pwsh
+        run: choco install unzip -y --no-progress
+
       - name: Setup NuGet (flutter_inappwebview_windows 依赖)
         uses: nuget/setup-nuget@v2
 
