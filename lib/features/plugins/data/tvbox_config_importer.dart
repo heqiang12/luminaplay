@@ -1,10 +1,12 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 
 import '../../../core/models/media_models.dart';
 import '../domain/plugin_models.dart';
+import '../engines/aes_cipher.dart';
 
 /// TVBox 标准配置解析结果
 class TvBoxImportResult {
@@ -26,33 +28,196 @@ class TvBoxImportResult {
 }
 
 /// 标准 TVBox JSON 配置导入器：
-/// - 支持导入 `type=0` (CMS XML) 与 `type=1` (CMS JSON) 标准采集源
-/// - 支持导入 `type=4` (T4 远程 HTTP JSON API 源)
-/// - 支持导入 `type=3` 中的跨平台 DRPY / JS 规则站点（`api` 或 `ext` 指向 `.js`）
-/// - 自动去除常见 `//` 注释行（保留 URL 内的 `http://` 与 `https://`）
+/// - 自动使用 `okhttp/3.15` User-Agent 拉取配置，兼容校验 UA 的 TVBox 订阅链接
+/// - 自动解码三大常见伪装/加密格式：
+///   1. 图片隐写 Base64（`<JPEG/PNG 二进制>**<Base64 JSON>`，如饭太硬等接口）
+///   2. TVBox 标准 `2423...2324` AES-128-CBC 十六进制加密壳
+///   3. 裸 Base64 JSON 订阅文本
+/// - 支持多仓索引（`urls` 数组）自动追踪首个可用子仓
+/// - 支持导入 `type=0` (CMS XML)、`type=1` (CMS JSON)、`type=4` (T4 远程 API) 与 `type=3` (DRPY2 / CatVodOpen 跨平台 JS)
 /// - 明确识别并跳过仅限安卓 JVM 执行的 `.jar` / `csp_*` 爬虫站点，避免跨端报错
 class TvBoxConfigImporter {
   const TvBoxConfigImporter();
 
-  /// 从远程 URL 拉取并解析 TVBox JSON 配置
-  Future<TvBoxImportResult> fetchAndParseFromUrl(Dio dio, String url) async {
+  static const String _tvBoxUserAgent = 'okhttp/3.15';
+
+  /// 从远程 URL 拉取并解析 TVBox 配置（支持图片隐写 Base64、AES 加密与多仓自动展开）
+  Future<TvBoxImportResult> fetchAndParseFromUrl(
+    Dio dio,
+    String url, {
+    int maxDepth = 1,
+  }) async {
     final trimmed = url.trim();
     if (trimmed.isEmpty) {
       throw const FormatException('TVBox 配置链接不能为空');
     }
-    final res = await dio.get<String>(
+    final res = await dio.get<List<int>>(
       trimmed,
-      options: Options(responseType: ResponseType.plain),
+      options: Options(
+        responseType: ResponseType.bytes,
+        headers: const <String, String>{
+          'User-Agent': _tvBoxUserAgent,
+          'Accept': '*/*',
+        },
+      ),
     );
-    if (res.statusCode != 200 || res.data == null) {
+    if (res.statusCode != 200 || res.data == null || res.data!.isEmpty) {
       throw Exception('拉取 TVBox 配置失败 (HTTP ${res.statusCode})');
     }
-    return parseJsonText(res.data!, baseConfigUrl: trimmed);
+
+    final decodedJsonText = decodeRawPayloadBytes(res.data!);
+    final cleaned = stripJsonComments(decodedJsonText).trim();
+    if (cleaned.isEmpty) {
+      throw const FormatException('TVBox 配置内容为空');
+    }
+
+    final decoded = jsonDecode(cleaned);
+    if (decoded is Map<String, dynamic> &&
+        decoded['sites'] is! List &&
+        decoded['urls'] is List &&
+        maxDepth > 0) {
+      // 多仓目录配置：自动尝试追踪首个可用子仓
+      final urls = decoded['urls'] as List<dynamic>;
+      for (final entry in urls.whereType<Map<dynamic, dynamic>>()) {
+        final subUrl = (entry['url'] ?? '').toString().trim();
+        if (subUrl.startsWith('http://') || subUrl.startsWith('https://')) {
+          try {
+            return await fetchAndParseFromUrl(dio, subUrl, maxDepth: maxDepth - 1);
+          } catch (_) {
+            continue;
+          }
+        }
+      }
+      throw const FormatException('多仓配置中的所有子仓链接均无法拉取');
+    }
+
+    return parseJsonText(decodedJsonText, baseConfigUrl: trimmed);
   }
 
-  /// 解析 TVBox 配置 JSON 文本
+  /// 将原始响应字节自动解包为可读 JSON 文本（支持明文 UTF-8、图片隐写 `**` Base64、TVBox AES 十六进制加密、裸 Base64）
+  static String decodeRawPayloadBytes(List<int> rawBytes) {
+    if (rawBytes.isEmpty) return '';
+
+    // 1. 先检查是否为二进制图片隐写 `**<Base64>`（直接按字节搜索 0x2A 0x2A，避免 JPEG 头部破坏 UTF-8 解码）
+    final stegoDecoded = _tryDecodeStegoBase64Bytes(rawBytes);
+    if (stegoDecoded != null) {
+      return stegoDecoded;
+    }
+
+    // 2. 尝试 UTF-8 文本解码后走文本级解包（明文 JSON / `2423...2324` AES 加密 / 文本 `**` / 裸 Base64）
+    final text = utf8.decode(rawBytes, allowMalformed: true).trim();
+    return decodeRawPayloadText(text);
+  }
+
+  /// 将字符串形式的配置负载解包为明文 JSON（供直接粘贴配置文本或单元测试使用）
+  static String decodeRawPayloadText(String rawText) {
+    final trimmed = rawText.trim();
+    if (trimmed.isEmpty) return '';
+
+    // 1. 已经是明文 JSON 或带 `//` 注释的 JSON
+    if (trimmed.startsWith('{') || trimmed.startsWith('//')) {
+      return trimmed;
+    }
+
+    // 2. TVBox 标准 AES-128-CBC 十六进制加密壳（以 `2423` 即 `$#` 开头并包含 `2324` 即 `#$`）
+    final aesDecoded = _tryDecodeTvBoxAesHex(trimmed);
+    if (aesDecoded != null) {
+      return aesDecoded;
+    }
+
+    // 3. 文本前缀 + `**` + Base64
+    final starIdx = trimmed.indexOf('**');
+    if (starIdx >= 0) {
+      final candidate = _tryDecodeBase64ToJsonText(trimmed.substring(starIdx + 2));
+      if (candidate != null) return candidate;
+    }
+
+    // 4. 裸 Base64 编码的 JSON
+    final bareB64 = _tryDecodeBase64ToJsonText(trimmed);
+    if (bareB64 != null) return bareB64;
+
+    return trimmed;
+  }
+
+  static String? _tryDecodeStegoBase64Bytes(List<int> bytes) {
+    // 仅在文件头不是 `{` 且不是 `//` 时尝试图片/二进制隐写扫描
+    var firstNonWs = 0;
+    while (firstNonWs < bytes.length &&
+        (bytes[firstNonWs] == 0x20 ||
+            bytes[firstNonWs] == 0x0A ||
+            bytes[firstNonWs] == 0x0D ||
+            bytes[firstNonWs] == 0x09)) {
+      firstNonWs++;
+    }
+    if (firstNonWs < bytes.length && bytes[firstNonWs] == 0x7B) {
+      return null; // 以 '{' 开头，直接走明文路径
+    }
+
+    // 倒序或正序定位 `**`（0x2A, 0x2A），尝试把其后内容当作 Base64 解码
+    for (var i = 0; i < bytes.length - 2; i++) {
+      if (bytes[i] == 0x2A && bytes[i + 1] == 0x2A) {
+        final tailBytes = bytes.sublist(i + 2);
+        final tailAscii = latin1.decode(tailBytes, allowInvalid: true);
+        final decoded = _tryDecodeBase64ToJsonText(tailAscii);
+        if (decoded != null) return decoded;
+      }
+    }
+    return null;
+  }
+
+  static String? _tryDecodeBase64ToJsonText(String raw) {
+    final cleaned = raw.replaceAll(RegExp(r'\s+'), '');
+    if (cleaned.length < 16) return null;
+    if (!RegExp(r'^[A-Za-z0-9+/=_-]+$').hasMatch(cleaned)) return null;
+    try {
+      final normalized = base64.normalize(cleaned.replaceAll('-', '+').replaceAll('_', '/'));
+      final text = utf8.decode(base64Decode(normalized), allowMalformed: false).trim();
+      if (text.startsWith('{') || text.startsWith('//') || text.contains('"sites"')) {
+        return text;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// 解码 TVBox 常见 AES-128-CBC 十六进制加密壳：`2423<hex(key)>2324<hex(ciphertext)><hex(iv, 26 hex chars)>`
+  static String? _tryDecodeTvBoxAesHex(String raw) {
+    final hex = raw.replaceAll(RegExp(r'\s+'), '').toLowerCase();
+    if (!hex.startsWith('2423') || hex.length < 64) return null;
+    final keyEndIdx = hex.indexOf('2324', 4);
+    if (keyEndIdx <= 4) return null;
+    final bodyStart = keyEndIdx + 4;
+    if (hex.length - bodyStart <= 26) return null;
+
+    try {
+      final keyHex = hex.substring(4, keyEndIdx);
+      final ivHex = hex.substring(hex.length - 26);
+      final cipherHex = hex.substring(bodyStart, hex.length - 26);
+      if (cipherHex.isEmpty || cipherHex.length % 2 != 0) return null;
+
+      final rawKeyStr = utf8.decode(AesCipher.hexToBytes(keyHex));
+      final rawIvStr = utf8.decode(AesCipher.hexToBytes(ivHex));
+      final paddedKey = rawKeyStr.padRight(16, '0').substring(0, 16);
+      final paddedIv = rawIvStr.padRight(16, '0').substring(0, 16);
+
+      final plainBytes = AesCipher.decryptBytes(
+        ciphertext: AesCipher.hexToBytes(cipherHex),
+        key: Uint8List.fromList(utf8.encode(paddedKey)),
+        iv: Uint8List.fromList(utf8.encode(paddedIv)),
+        mode: 'CBC',
+        padding: 'Pkcs7',
+      );
+      final text = utf8.decode(plainBytes, allowMalformed: false).trim();
+      if (text.startsWith('{') || text.startsWith('//') || text.contains('"sites"')) {
+        return text;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// 解析 TVBox 配置 JSON 文本（也自动兼容直接粘贴 `**` Base64 或 `2423...2324` 加密文本）
   TvBoxImportResult parseJsonText(String rawText, {String? baseConfigUrl}) {
-    final cleaned = stripJsonComments(rawText).trim();
+    final unpacked = decodeRawPayloadText(rawText);
+    final cleaned = stripJsonComments(unpacked).trim();
     if (cleaned.isEmpty) {
       throw const FormatException('TVBox 配置内容为空');
     }
@@ -64,6 +229,13 @@ class TvBoxConfigImporter {
 
     final sites = decoded['sites'];
     if (sites is! List<dynamic>) {
+      if (decoded['urls'] is List<dynamic> && (decoded['urls'] as List).isNotEmpty) {
+        final first = (decoded['urls'] as List).first;
+        final hintUrl = first is Map ? (first['url'] ?? '').toString() : '';
+        throw FormatException(
+          '检测到这是 TVBox 多仓目录配置，请改用远程链接导入（自动展开子仓）${hintUrl.isNotEmpty ? '，或直接导入子仓：$hintUrl' : ''}',
+        );
+      }
       throw const FormatException('未在配置中找到 sites 站点数组');
     }
 

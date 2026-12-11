@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:luminaplay/core/models/media_models.dart';
@@ -7,6 +8,7 @@ import 'package:luminaplay/core/network/dio_factory.dart';
 import 'package:luminaplay/features/plugins/data/github_repo_importer.dart';
 import 'package:luminaplay/features/plugins/data/tvbox_config_importer.dart';
 import 'package:luminaplay/features/plugins/domain/plugin_models.dart';
+import 'package:luminaplay/features/plugins/engines/aes_cipher.dart';
 import 'package:luminaplay/features/plugins/engines/drpy_selector.dart';
 import 'package:luminaplay/features/plugins/engines/js_rule_engine.dart';
 import 'package:luminaplay/features/plugins/engines/tvbox_t4_engine.dart';
@@ -213,6 +215,48 @@ var rule = {
           return;
         }
 
+        // 6. 模拟饭太硬风格：校验 okhttp UA + JPEG 二进制头 + `**` + Base64 JSON 隐写配置
+        if (path == '/tvbox/stego') {
+          final ua = req.headers.value('user-agent') ?? '';
+          if (!ua.toLowerCase().contains('okhttp')) {
+            req.response.statusCode = 403;
+            await req.response.close();
+            return;
+          }
+          final innerJson = '''
+// 注释行
+{
+  "sites": [
+    { "key": "jar_only", "name": "安卓JAR", "type": 3, "api": "csp_WoGGGuard" },
+    { "key": "js_live", "name": "隐写JS源", "type": 3, "api": "$baseUrl/drpy2.min.js", "ext": "$baseUrl/remote/drpy_cinema.js" }
+  ]
+}
+''';
+          final fakeJpegPrefix = <int>[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x80, 0xFE];
+          final payload = <int>[
+            ...fakeJpegPrefix,
+            0x2A,
+            0x2A,
+            ...utf8.encode(base64Encode(utf8.encode(innerJson))),
+          ];
+          req.response.headers.contentType = ContentType('image', 'jpeg');
+          req.response.add(payload);
+          await req.response.close();
+          return;
+        }
+
+        // 7. 模拟 TVBox 多仓目录（urls）自动追踪子仓
+        if (path == '/tvbox/multi') {
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode(<String, dynamic>{
+            'urls': <Map<String, String>>[
+              <String, String>{'name': '主仓', 'url': '$baseUrl/tvbox/stego'},
+            ],
+          }));
+          await req.response.close();
+          return;
+        }
+
         req.response.statusCode = 404;
         await req.response.close();
       });
@@ -406,6 +450,43 @@ function play(flag, id) {
       final stdStream = await stdEngine.resolvePlayStream(stdDetail.routes.first.episodes.first);
       expect(stdStream.url, contains('/hls/ep_token_std_99.m3u8?sig='));
       expect(stdStream.headers['X-JS-Flag'], '超清源');
+    });
+
+    test('TvBoxConfigImporter 支持 okhttp UA、JPEG 图片隐写 ** Base64、2423 AES 加密壳与多仓自动展开', () async {
+      final dio = DioFactory.create();
+      const importer = TvBoxConfigImporter();
+
+      // 1. JPEG 二进制隐写 `**` Base64 + okhttp/3.15 UA 校验
+      final stegoRes = await importer.fetchAndParseFromUrl(dio, '$baseUrl/tvbox/stego');
+      expect(stegoRes.jsCount, 1);
+      expect(stegoRes.skippedJarCount, 1);
+      expect(stegoRes.plugins.first.name, '隐写JS源');
+
+      // 2. 多仓目录 `urls` 自动追踪首个可用子仓
+      final multiRes = await importer.fetchAndParseFromUrl(dio, '$baseUrl/tvbox/multi');
+      expect(multiRes.jsCount, 1);
+      expect(multiRes.plugins.first.name, '隐写JS源');
+
+      // 3. TVBox `2423...2324` AES-128-CBC 十六进制加密壳解密
+      const rawKey = 'mykey123';
+      const rawIv = '1700000000000'; // 13 chars -> 26 hex chars
+      const plainJson = '{"sites":[{"key":"t4_aes","name":"加密T4源","type":4,"api":"https://t4.example/api"}]}';
+      final keyBytes = Uint8List.fromList(utf8.encode(rawKey.padRight(16, '0')));
+      final ivBytes = Uint8List.fromList(utf8.encode(rawIv.padRight(16, '0')));
+      final cipherBytes = AesCipher.encryptBytes(
+        plaintext: Uint8List.fromList(utf8.encode(plainJson)),
+        key: keyBytes,
+        iv: ivBytes,
+        mode: 'CBC',
+        padding: 'Pkcs7',
+      );
+      final envelope = '2423${AesCipher.bytesToHex(Uint8List.fromList(utf8.encode(rawKey)))}'
+          '2324${AesCipher.bytesToHex(cipherBytes)}'
+          '${AesCipher.bytesToHex(Uint8List.fromList(utf8.encode(rawIv)))}';
+
+      final aesRes = importer.parseJsonText(envelope);
+      expect(aesRes.t4Count, 1);
+      expect(aesRes.plugins.first.name, '加密T4源');
     });
   });
 }
