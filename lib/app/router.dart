@@ -68,11 +68,17 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/detail',
         builder: (context, state) {
-          final media = state.extra;
-          if (media is! MediaItem) {
-            return const Scaffold(body: Center(child: Text('缺少影视参数')));
+          final extra = state.extra;
+          if (extra is MediaDetailRouteArgs) {
+            return MediaDetailPage(
+              media: extra.media,
+              initialMatch: extra.initialMatch,
+            );
           }
-          return MediaDetailPage(media: media);
+          if (extra is MediaItem) {
+            return MediaDetailPage(media: extra);
+          }
+          return const Scaffold(body: Center(child: Text('缺少影视参数')));
         },
       ),
       GoRoute(

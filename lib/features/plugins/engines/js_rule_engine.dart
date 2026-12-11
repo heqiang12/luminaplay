@@ -16,7 +16,7 @@ import 'webview_media_sniffer.dart';
 /// 同时原生兼容两种生态：
 /// 1. DRPY2 规则（`var rule = { title, host, searchUrl, 一级, 二级, 搜索, lazy, play_parse, headers }`，支持选择器与 `js:` 代码块）
 /// 2. 标准 JS 规则脚本（导出 `search(keyword)`、`detail(id)`、`play(flag, id)` 函数）
-class JsRulePluginEngine implements MediaProvider {
+class JsRulePluginEngine implements BrowsableMediaProvider {
   JsRulePluginEngine({
     required this.manifest,
     required this.dio,
@@ -43,6 +43,137 @@ class JsRulePluginEngine implements MediaProvider {
 
   @override
   int get priority => manifest.priority;
+
+  @override
+  Future<List<ProviderCategory>> fetchCategories() async {
+    final meta = await _ensureLoaded();
+    final categories = <ProviderCategory>[
+      const ProviderCategory(id: '', name: '最新更新'),
+    ];
+    final seenIds = <String>{''};
+
+    // 1. 标准 JS 规则导出 `categories()`
+    if (meta.hasStandardCategories) {
+      final code = '''
+${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.script))}
+return await categories();
+''';
+      final raw = await _evalJsWithBridge(
+        bodyCode: code,
+        baseHeaders: <String, String>{...manifest.headers, ...meta.ruleHeaders},
+      );
+      final decoded = _decodeJsonDynamic(raw);
+      if (decoded is List<dynamic>) {
+        for (final item in decoded.whereType<Map<dynamic, dynamic>>()) {
+          final cid = (item['id'] ?? item['type_id'] ?? '').toString().trim();
+          final cname = (item['name'] ?? item['type_name'] ?? '').toString().trim();
+          if (cid.isNotEmpty && cname.isNotEmpty && seenIds.add(cid)) {
+            categories.add(ProviderCategory(id: cid, name: cname));
+          }
+        }
+      }
+      return categories;
+    }
+
+    // 2. DRPY2 规则：`class_name` + `class_url`（用 `&` 分隔）
+    final rule = meta.drpyRule;
+    if (rule != null) {
+      final names = (rule['class_name'] ?? '').toString().split('&').map((e) => e.trim()).toList();
+      final urls = (rule['class_url'] ?? '').toString().split('&').map((e) => e.trim()).toList();
+      final count = names.length < urls.length ? names.length : urls.length;
+      for (var i = 0; i < count; i++) {
+        if (names[i].isNotEmpty && urls[i].isNotEmpty && seenIds.add(urls[i])) {
+          categories.add(ProviderCategory(id: urls[i], name: names[i]));
+        }
+      }
+    }
+    return categories;
+  }
+
+  @override
+  Future<ProviderBrowsePage> browseCategory({
+    String categoryId = '',
+    int page = 1,
+  }) async {
+    final meta = await _ensureLoaded();
+    final mergedHeaders = <String, String>{...manifest.headers, ...meta.ruleHeaders};
+
+    // 1. 标准 JS 规则导出 `list(catId, page)`
+    if (meta.hasStandardList) {
+      final code = '''
+${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.script))}
+return await list(${jsonEncode(categoryId)}, $page);
+''';
+      final raw = await _evalJsWithBridge(bodyCode: code, baseHeaders: mergedHeaders);
+      final decoded = _decodeJsonDynamic(raw);
+      final items = _parseDynamicMatches(decoded, meta.effectiveHost);
+      final hasMore = decoded is Map && decoded['hasMore'] is bool
+          ? decoded['hasMore'] as bool
+          : items.length >= 10;
+      return ProviderBrowsePage(items: items, page: page, hasMore: hasMore);
+    }
+
+    // 2. DRPY2 规则：`url` 分类模板 + `一级` 解析
+    final rule = meta.drpyRule;
+    if (rule != null) {
+      final host = meta.effectiveHost;
+      final urlTpl = (rule['url'] ?? '').toString().trim();
+      final yijiSpec = (rule['yiji'] ?? '').toString().trim();
+      if (urlTpl.isEmpty || yijiSpec.isEmpty) {
+        return ProviderBrowsePage(items: const <ProviderMediaMatch>[], page: page);
+      }
+
+      var effectiveCatId = categoryId.trim();
+      if (effectiveCatId.isEmpty) {
+        final classUrls = (rule['class_url'] ?? '')
+            .toString()
+            .split('&')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        if (classUrls.isNotEmpty) effectiveCatId = classUrls.first;
+      }
+
+      final pageUrl = DrpySelector.urljoin(
+        host,
+        urlTpl
+            .replaceAll('fyclass', Uri.encodeComponent(effectiveCatId))
+            .replaceAll('fypage', '$page'),
+      );
+      final html = await _httpRequest(pageUrl, headers: mergedHeaders);
+
+      List<ProviderMediaMatch> items;
+      if (yijiSpec.startsWith('js:')) {
+        final jsBody = autoAwaitNetworkCalls(yijiSpec.substring(3));
+        final code = '''
+${meta.script}
+var HOST = ${jsonEncode(host)};
+var MY_URL = ${jsonEncode(pageUrl)};
+var input = MY_URL;
+var MY_CATE = ${jsonEncode(effectiveCatId)};
+var MY_PAGE = $page;
+var html = ${jsonEncode(html)};
+var d = [];
+$jsBody
+return typeof __lp_result !== 'undefined' ? __lp_result : d;
+''';
+        final raw = await _evalJsWithBridge(bodyCode: code, baseHeaders: mergedHeaders);
+        items = _parseDynamicMatches(_decodeJsonDynamic(raw), host);
+      } else if (yijiSpec.startsWith('json:')) {
+        items = _parseDrpyJsonSearch(html, yijiSpec.substring(5), host);
+      } else {
+        items = _parseDrpySelectorSearch(html, yijiSpec, host);
+      }
+
+      return ProviderBrowsePage(
+        items: items,
+        page: page,
+        hasMore: items.length >= 10,
+      );
+    }
+
+    return ProviderBrowsePage(items: const <ProviderMediaMatch>[], page: page);
+  }
 
   @override
   Future<List<ProviderMediaMatch>> search(String keyword) async {
@@ -183,6 +314,8 @@ return {
   hasStandardSearch: typeof search === 'function',
   hasStandardDetail: typeof detail === 'function',
   hasStandardPlay: typeof play === 'function',
+  hasStandardCategories: typeof categories === 'function',
+  hasStandardList: typeof list === 'function',
   hasDrpyRule: typeof rule === 'object' && rule !== null,
   hasDrpyLazy: typeof rule === 'object' && rule !== null && (
     typeof rule.lazy === 'function' ||
@@ -192,6 +325,8 @@ return {
     title: rule.title || '',
     host: rule.host || '',
     url: rule.url || '',
+    class_name: rule.class_name || '',
+    class_url: rule.class_url || '',
     searchUrl: rule.searchUrl || '',
     headers: rule.headers || {},
     play_parse: !!rule.play_parse,
@@ -231,6 +366,8 @@ return {
       hasStandardSearch: decoded['hasStandardSearch'] == true,
       hasStandardDetail: decoded['hasStandardDetail'] == true,
       hasStandardPlay: decoded['hasStandardPlay'] == true,
+      hasStandardCategories: decoded['hasStandardCategories'] == true,
+      hasStandardList: decoded['hasStandardList'] == true,
       hasDrpyLazy: decoded['hasDrpyLazy'] == true,
       drpyRule: ruleMap,
       effectiveHost: host,
@@ -922,10 +1059,10 @@ $bodyCode
     return episodeId.substring(0, idx).trim();
   }
 
-  /// 自动为非 async 的入口函数 `search` / `detail` / `play` / `lazy` 补齐 `async`，兼容同步风格写法
+  /// 自动为非 async 的入口函数 `search` / `detail` / `play` / `categories` / `list` / `lazy` 补齐 `async`，兼容同步风格写法
   static String ensureAsyncEntryFunctions(String code) {
     var result = code.replaceAllMapped(
-      RegExp(r'(?<!async\s)\bfunction\s+(search|detail|play)\s*\('),
+      RegExp(r'(?<!async\s)\bfunction\s+(search|detail|play|categories|list)\s*\('),
       (m) => 'async function ${m.group(1)}(',
     );
     result = result.replaceAllMapped(
@@ -1072,6 +1209,8 @@ class _ParsedJsMeta {
     required this.hasStandardSearch,
     required this.hasStandardDetail,
     required this.hasStandardPlay,
+    required this.hasStandardCategories,
+    required this.hasStandardList,
     required this.hasDrpyLazy,
     required this.drpyRule,
     required this.effectiveHost,
@@ -1082,6 +1221,8 @@ class _ParsedJsMeta {
   final bool hasStandardSearch;
   final bool hasStandardDetail;
   final bool hasStandardPlay;
+  final bool hasStandardCategories;
+  final bool hasStandardList;
   final bool hasDrpyLazy;
   final Map<String, dynamic>? drpyRule;
   final String effectiveHost;

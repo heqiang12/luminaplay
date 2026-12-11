@@ -7,8 +7,8 @@ import '../../../core/models/media_models.dart';
 import '../domain/media_provider.dart';
 import '../domain/plugin_models.dart';
 
-/// 标准影视采集 JSON / XML 引擎（兼容苹果 CMS v10 JSON 与 TVBox type=0/1 标准采集源）
-class CmsJsonPluginEngine implements MediaProvider {
+/// 标准影视采集 JSON / XML 引擎（兼容苹果 CMS v10 JSON 与 TVBox type=0/1 标准采集源，支持分类直览与翻页）
+class CmsJsonPluginEngine implements BrowsableMediaProvider {
   CmsJsonPluginEngine({
     required this.manifest,
     required this.dio,
@@ -28,6 +28,96 @@ class CmsJsonPluginEngine implements MediaProvider {
 
   @override
   int get priority => manifest.priority;
+
+  @override
+  Future<List<ProviderCategory>> fetchCategories() async {
+    if (manifest.baseUrl.isEmpty) return const <ProviderCategory>[];
+    final url = _buildUrl(manifest.baseUrl, '?ac=list');
+    final response = await dio.get<dynamic>(
+      url,
+      options: Options(headers: manifest.headers),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('CMS 源 ${manifest.name} 获取分类失败 (HTTP ${response.statusCode})');
+    }
+
+    final categories = <ProviderCategory>[
+      const ProviderCategory(id: '', name: '最新更新'),
+    ];
+    final seenIds = <String>{''};
+
+    final rawData = response.data;
+    if (rawData is String && rawData.trimLeft().startsWith('<')) {
+      final doc = XmlDocument.parse(rawData.trimLeft());
+      for (final ty in doc.findAllElements('ty')) {
+        final cid = (ty.getAttribute('id') ?? '').trim();
+        final cname = ty.innerText.trim();
+        if (cid.isNotEmpty && cname.isNotEmpty && seenIds.add(cid)) {
+          categories.add(ProviderCategory(id: cid, name: cname));
+        }
+      }
+      return categories;
+    }
+
+    final data = _decodeJsonBody(rawData);
+    final rawClass = data['class'] as List<dynamic>? ?? const <dynamic>[];
+    for (final item in rawClass.whereType<Map<dynamic, dynamic>>()) {
+      final cid = (item['type_id'] ?? item['id'] ?? '').toString().trim();
+      final cname = (item['type_name'] ?? item['name'] ?? '').toString().trim();
+      if (cid.isNotEmpty && cname.isNotEmpty && seenIds.add(cid)) {
+        categories.add(ProviderCategory(id: cid, name: cname));
+      }
+    }
+    return categories;
+  }
+
+  @override
+  Future<ProviderBrowsePage> browseCategory({
+    String categoryId = '',
+    int page = 1,
+  }) async {
+    if (manifest.baseUrl.isEmpty) {
+      return ProviderBrowsePage(items: const <ProviderMediaMatch>[], page: page);
+    }
+
+    final query = StringBuffer('?ac=detail&pg=$page');
+    if (categoryId.trim().isNotEmpty) {
+      query.write('&t=${Uri.encodeQueryComponent(categoryId.trim())}');
+    }
+    final url = _buildUrl(manifest.baseUrl, query.toString());
+    final response = await dio.get<dynamic>(
+      url,
+      options: Options(headers: manifest.headers),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('CMS 源 ${manifest.name} 拉取片单失败 (HTTP ${response.statusCode})');
+    }
+
+    final rawData = response.data;
+    final items = _parseResponseToMatches(rawData);
+    var pageCount = page;
+
+    if (rawData is String && rawData.trimLeft().startsWith('<')) {
+      try {
+        final doc = XmlDocument.parse(rawData.trimLeft());
+        final listEl = doc.findAllElements('list').firstOrNull;
+        pageCount = int.tryParse(listEl?.getAttribute('pagecount') ?? '') ??
+            (items.length >= 10 ? page + 1 : page);
+      } catch (_) {}
+    } else {
+      final data = _decodeJsonBody(rawData);
+      pageCount = (data['pagecount'] is num)
+          ? (data['pagecount'] as num).toInt()
+          : int.tryParse(data['pagecount']?.toString() ?? '') ??
+              (items.length >= 10 ? page + 1 : page);
+    }
+
+    return ProviderBrowsePage(
+      items: items,
+      page: page,
+      hasMore: page < pageCount && items.isNotEmpty,
+    );
+  }
 
   @override
   Future<List<ProviderMediaMatch>> search(String keyword) async {

@@ -14,14 +14,30 @@ import '../../plugins/domain/media_provider.dart';
 import '../../plugins/providers/plugin_providers.dart';
 import '../domain/match_relevance_filter.dart';
 
-/// 统一影视详情页：
-/// - 并发聚合查询所有已启用播放源与网盘挂载（单源 12s 超时保护 + 智能降噪 + 相关性分级）
-/// - 按播放源单行紧凑分组展示，多源不刷屏、超长标题自动截断，线路与选集首屏直达
-/// - 支持 Bangumi 简介自动补全、改词重搜、历史精准续播与跨源对齐
-class MediaDetailPage extends ConsumerStatefulWidget {
-  const MediaDetailPage({super.key, required this.media});
+/// 详情页路由参数（支持从「片源直览」直带已命中的 `initialMatch`，实现 0 等待直出选集）
+class MediaDetailRouteArgs {
+  const MediaDetailRouteArgs({
+    required this.media,
+    this.initialMatch,
+  });
 
   final MediaItem media;
+  final ProviderMediaMatch? initialMatch;
+}
+
+/// 统一影视详情页：
+/// - 并发聚合查询所有已启用播放源与网盘挂载（单源 12s 超时保护 + 智能降噪 + 相关性分级）
+/// - 支持从「片源直览」直带 `initialMatch` 秒出选集，同时后台补充其他源与网盘
+/// - 按播放源单行紧凑分组展示，多源不刷屏、超长标题自动截断，线路与选集首屏直达
+class MediaDetailPage extends ConsumerStatefulWidget {
+  const MediaDetailPage({
+    super.key,
+    required this.media,
+    this.initialMatch,
+  });
+
+  final MediaItem media;
+  final ProviderMediaMatch? initialMatch;
 
   @override
   ConsumerState<MediaDetailPage> createState() => _MediaDetailPageState();
@@ -49,9 +65,19 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
     super.initState();
     _media = widget.media;
     _searchKeyword = widget.media.title;
+    if (widget.initialMatch != null) {
+      final init = widget.initialMatch!;
+      _relevantMatches = <ProviderMediaMatch>[init];
+      _matches = <ProviderMediaMatch>[init];
+      _selectedMatchIndex = 0;
+      _loadingSources = false;
+    }
     Future<void>.microtask(() {
       unawaited(_hydrateMetadata());
-      unawaited(_aggregateSources());
+      if (widget.initialMatch != null && widget.initialMatch!.routes.isEmpty) {
+        unawaited(_ensureMatchDetailLoaded(0));
+      }
+      unawaited(_aggregateSources(silentInitial: widget.initialMatch != null));
     });
   }
 
@@ -68,21 +94,27 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
     }
   }
 
-  Future<void> _aggregateSources({String? overrideKeyword}) async {
+  Future<void> _aggregateSources({
+    String? overrideKeyword,
+    bool silentInitial = false,
+  }) async {
     final keyword = (overrideKeyword ?? _searchKeyword).trim();
     if (overrideKeyword != null) {
       _searchKeyword = keyword;
     }
 
-    setState(() {
-      _loadingSources = true;
-      _showWeakMatches = false;
-    });
+    if (!silentInitial) {
+      setState(() {
+        _loadingSources = true;
+        _showWeakMatches = false;
+      });
+    }
     final providers = ref.read(activeMediaProvidersProvider);
     final history = await ref.read(historyRepositoryProvider).getByMediaUid(_media.uid);
 
     if (providers.isEmpty || keyword.isEmpty) {
       if (!mounted) return;
+      if (widget.initialMatch != null && silentInitial) return;
       setState(() {
         _loadingSources = false;
         _relevantMatches = const <ProviderMediaMatch>[];
@@ -104,6 +136,9 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
 
     final batches = await Future.wait(futures);
     final rawMerged = <ProviderMediaMatch>[];
+    if (widget.initialMatch != null && overrideKeyword == null) {
+      rawMerged.add(widget.initialMatch!);
+    }
     for (final b in batches) {
       rawMerged.addAll(b);
     }

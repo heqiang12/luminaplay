@@ -7,6 +7,7 @@ import '../../../core/models/media_models.dart';
 import '../../../core/providers/storage_providers.dart';
 import '../../catalog/providers/catalog_providers.dart';
 import '../data/github_repo_importer.dart';
+import '../data/plugin_health_checker.dart';
 import '../data/plugin_update_manager.dart';
 import '../data/tvbox_config_importer.dart';
 import '../domain/media_provider.dart';
@@ -30,6 +31,9 @@ class PluginsPage extends ConsumerStatefulWidget {
 
 class _PluginsPageState extends ConsumerState<PluginsPage> {
   bool _checkingUpdates = false;
+
+  /// null 表示全部；'' 表示未分组；非空字符串表示指定分组名
+  String? _selectedGroupFilter;
 
   Future<void> _runUpdateCheck() async {
     setState(() => _checkingUpdates = true);
@@ -163,6 +167,32 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
     }
   }
 
+  Future<void> _showEditGroupsDialog(
+    PluginManifest manifest,
+    List<String> allGroups,
+  ) async {
+    final updated = await showDialog<List<String>>(
+      context: context,
+      builder: (_) => _EditPluginGroupsDialog(
+        pluginName: manifest.name,
+        currentGroups: manifest.groups,
+        allExistingGroups: allGroups,
+      ),
+    );
+    if (updated != null) {
+      await ref.read(installedPluginsProvider.notifier).updateGroups(manifest.id, updated);
+    }
+  }
+
+  Future<void> _showBatchHealthCheckDialog(List<PluginManifest> targets) async {
+    if (targets.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (_) => _BatchHealthCheckDialog(targets: targets),
+    );
+  }
+
   Future<void> _showRuleTesterDialog(PluginManifest manifest) async {
     await showDialog<void>(
       context: context,
@@ -197,6 +227,8 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
   Widget build(BuildContext context) {
     final pluginsAsync = ref.watch(installedPluginsProvider);
     final subsAsync = ref.watch(subscriptionsProvider);
+    final allGroups = ref.watch(pluginGroupNamesProvider);
+    final healthMap = ref.watch(pluginHealthMapProvider);
 
     return DefaultTabController(
       length: 2,
@@ -277,88 +309,311 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                     ),
                   );
                 }
-                return ListView.separated(
-                  padding: const EdgeInsets.all(16),
-                  itemCount: plugins.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 10),
-                  itemBuilder: (context, index) {
-                    final p = plugins[index];
-                    return Card(
-                      child: ListTile(
-                        leading: CircleAvatar(
-                          child: Text(
-                            switch (p.engine) {
-                              PluginEngineType.xpath => 'XP',
-                              PluginEngineType.tvboxT4 => 'T4',
-                              PluginEngineType.jsRule => 'JS',
-                              PluginEngineType.staticCatalog => 'CC',
-                              PluginEngineType.alistWebdav => '网盘',
-                              PluginEngineType.cmsJson => 'CMS',
-                            },
-                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                // 按当前选中分组过滤展示列表
+                final activeGroupFilter = (_selectedGroupFilter != null &&
+                        _selectedGroupFilter!.isNotEmpty &&
+                        !allGroups.contains(_selectedGroupFilter))
+                    ? null
+                    : _selectedGroupFilter;
+
+                final filteredPlugins = plugins.where((p) {
+                  if (activeGroupFilter == null) return true;
+                  if (activeGroupFilter.isEmpty) return p.groups.isEmpty;
+                  return p.groups.contains(activeGroupFilter);
+                }).toList();
+
+                final ungroupedCount = plugins.where((p) => p.groups.isEmpty).length;
+
+                return Column(
+                  children: <Widget>[
+                    // 分组筛选 + 批量启停 + 一键批量测活工具条
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          bottom: BorderSide(
+                            color: Theme.of(context).colorScheme.outlineVariant.withValues(alpha: 0.4),
                           ),
-                        ),
-                        title: Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Text(
-                                p.name,
-                                style: const TextStyle(fontWeight: FontWeight.w600),
-                              ),
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                'v${p.version} · ${p.engine.label}',
-                                style: const TextStyle(fontSize: 11),
-                              ),
-                            ),
-                          ],
-                        ),
-                        subtitle: Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Text(
-                            p.description.isNotEmpty ? p.description : p.baseUrl,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        trailing: Wrap(
-                          spacing: 2,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: <Widget>[
-                            IconButton(
-                              tooltip: '实时自测规则',
-                              icon: const Icon(Icons.bug_report_outlined, size: 20),
-                              onPressed: () => _showRuleTesterDialog(p),
-                            ),
-                            IconButton(
-                              tooltip: '编辑规则 JSON',
-                              icon: const Icon(Icons.edit_outlined, size: 20),
-                              onPressed: () => _showImportOrEditDialog(existing: p),
-                            ),
-                            Switch(
-                              value: p.enabled,
-                              onChanged: (v) {
-                                ref.read(installedPluginsProvider.notifier).toggleEnabled(p.id, v);
-                              },
-                            ),
-                            IconButton(
-                              tooltip: '删除规则',
-                              icon: const Icon(Icons.delete_outline_rounded, size: 20),
-                              onPressed: () {
-                                ref.read(installedPluginsProvider.notifier).deletePlugin(p.id);
-                              },
-                            ),
-                          ],
                         ),
                       ),
-                    );
-                  },
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          SizedBox(
+                            height: 36,
+                            child: ListView(
+                              scrollDirection: Axis.horizontal,
+                              children: <Widget>[
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 6),
+                                  child: ChoiceChip(
+                                    visualDensity: VisualDensity.compact,
+                                    showCheckmark: false,
+                                    label: Text('全部 (${plugins.length})'),
+                                    selected: activeGroupFilter == null,
+                                    onSelected: (_) =>
+                                        setState(() => _selectedGroupFilter = null),
+                                  ),
+                                ),
+                                ...allGroups.map((g) {
+                                  final cnt = plugins.where((p) => p.groups.contains(g)).length;
+                                  return Padding(
+                                    padding: const EdgeInsets.only(right: 6),
+                                    child: ChoiceChip(
+                                      visualDensity: VisualDensity.compact,
+                                      showCheckmark: false,
+                                      avatar: const Icon(Icons.folder_outlined, size: 15),
+                                      label: Text('$g ($cnt)'),
+                                      selected: activeGroupFilter == g,
+                                      onSelected: (_) =>
+                                          setState(() => _selectedGroupFilter = g),
+                                    ),
+                                  );
+                                }),
+                                if (allGroups.isNotEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 6),
+                                    child: ChoiceChip(
+                                      visualDensity: VisualDensity.compact,
+                                      showCheckmark: false,
+                                      label: Text('未分组 ($ungroupedCount)'),
+                                      selected: activeGroupFilter == '',
+                                      onSelected: (_) =>
+                                          setState(() => _selectedGroupFilter = ''),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: <Widget>[
+                              FilledButton.tonalIcon(
+                                key: const Key('batch_health_check_button'),
+                                onPressed: filteredPlugins.isEmpty
+                                    ? null
+                                    : () => _showBatchHealthCheckDialog(filteredPlugins),
+                                icon: const Icon(Icons.speed_rounded, size: 17),
+                                label: Text(
+                                  activeGroupFilter == null
+                                      ? '一键批量测活 (${filteredPlugins.length})'
+                                      : '测活本组 (${filteredPlugins.length})',
+                                ),
+                              ),
+                              OutlinedButton.icon(
+                                key: const Key('group_enable_all_button'),
+                                onPressed: filteredPlugins.isEmpty
+                                    ? null
+                                    : () async {
+                                        await ref
+                                            .read(installedPluginsProvider.notifier)
+                                            .setEnabledBatch(
+                                              filteredPlugins.map((e) => e.id),
+                                              true,
+                                            );
+                                      },
+                                icon: const Icon(Icons.check_circle_outline_rounded, size: 17),
+                                label: const Text('本组全开'),
+                              ),
+                              OutlinedButton.icon(
+                                key: const Key('group_disable_all_button'),
+                                onPressed: filteredPlugins.isEmpty
+                                    ? null
+                                    : () async {
+                                        await ref
+                                            .read(installedPluginsProvider.notifier)
+                                            .setEnabledBatch(
+                                              filteredPlugins.map((e) => e.id),
+                                              false,
+                                            );
+                                      },
+                                icon: const Icon(Icons.pause_circle_outline_rounded, size: 17),
+                                label: const Text('本组全关'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: ListView.separated(
+                        padding: const EdgeInsets.all(16),
+                        itemCount: filteredPlugins.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 10),
+                        itemBuilder: (context, index) {
+                          final p = filteredPlugins[index];
+                          final health = healthMap[p.id];
+                          return Card(
+                            child: ListTile(
+                              leading: CircleAvatar(
+                                child: Text(
+                                  switch (p.engine) {
+                                    PluginEngineType.xpath => 'XP',
+                                    PluginEngineType.tvboxT4 => 'T4',
+                                    PluginEngineType.jsRule => 'JS',
+                                    PluginEngineType.staticCatalog => 'CC',
+                                    PluginEngineType.alistWebdav => '网盘',
+                                    PluginEngineType.cmsJson => 'CMS',
+                                  },
+                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                              title: Row(
+                                children: <Widget>[
+                                  Expanded(
+                                    child: Text(
+                                      p.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                                  if (health != null) ...<Widget>[
+                                    const SizedBox(width: 6),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: switch (health.status) {
+                                          PluginHealthStatus.healthy =>
+                                            Colors.green.withValues(alpha: 0.18),
+                                          PluginHealthStatus.empty =>
+                                            Colors.amber.withValues(alpha: 0.18),
+                                          PluginHealthStatus.timeout ||
+                                          PluginHealthStatus.error =>
+                                            Colors.redAccent.withValues(alpha: 0.18),
+                                        },
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        health.status == PluginHealthStatus.healthy
+                                            ? '${health.latencyMs}ms'
+                                            : health.status.label,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: switch (health.status) {
+                                            PluginHealthStatus.healthy => Colors.greenAccent,
+                                            PluginHealthStatus.empty => Colors.amber,
+                                            PluginHealthStatus.timeout ||
+                                            PluginHealthStatus.error =>
+                                              Colors.redAccent,
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding:
+                                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .surfaceContainerHighest,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      'v${p.version} · ${p.engine.label}',
+                                      style: const TextStyle(fontSize: 11),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(
+                                      health != null
+                                          ? '${health.message} · ${p.description.isNotEmpty ? p.description : p.baseUrl}'
+                                          : (p.description.isNotEmpty
+                                              ? p.description
+                                              : p.baseUrl),
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    if (p.groups.isNotEmpty) ...<Widget>[
+                                      const SizedBox(height: 6),
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 4,
+                                        children: p.groups
+                                            .map(
+                                              (g) => Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 7,
+                                                  vertical: 2,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: Theme.of(context)
+                                                      .colorScheme
+                                                      .primaryContainer
+                                                      .withValues(alpha: 0.4),
+                                                  borderRadius: BorderRadius.circular(6),
+                                                ),
+                                                child: Text(
+                                                  g,
+                                                  style: const TextStyle(fontSize: 11),
+                                                ),
+                                              ),
+                                            )
+                                            .toList(),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              trailing: Wrap(
+                                spacing: 2,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: <Widget>[
+                                  IconButton(
+                                    tooltip: '设置分组',
+                                    icon: const Icon(Icons.label_outline_rounded, size: 20),
+                                    onPressed: () => _showEditGroupsDialog(p, allGroups),
+                                  ),
+                                  IconButton(
+                                    tooltip: '实时自测规则',
+                                    icon: const Icon(Icons.bug_report_outlined, size: 20),
+                                    onPressed: () => _showRuleTesterDialog(p),
+                                  ),
+                                  IconButton(
+                                    tooltip: '编辑规则 JSON',
+                                    icon: const Icon(Icons.edit_outlined, size: 20),
+                                    onPressed: () => _showImportOrEditDialog(existing: p),
+                                  ),
+                                  Switch(
+                                    value: p.enabled,
+                                    onChanged: (v) {
+                                      ref
+                                          .read(installedPluginsProvider.notifier)
+                                          .toggleEnabled(p.id, v);
+                                    },
+                                  ),
+                                  IconButton(
+                                    tooltip: '删除规则',
+                                    icon: const Icon(Icons.delete_outline_rounded, size: 20),
+                                    onPressed: () {
+                                      ref
+                                          .read(installedPluginsProvider.notifier)
+                                          .deletePlugin(p.id);
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
                 );
               },
             ),
@@ -1266,6 +1521,290 @@ class _GitHubBatchImportDialogState extends ConsumerState<_GitHubBatchImportDial
           onPressed: _running ? null : _startImport,
           icon: const Icon(Icons.download_rounded, size: 18),
           label: Text(_running ? '正在导入...' : '开始一键导入'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 编辑单条播放源所属分组弹窗（支持勾选已有分组 + 即时创建新分组标签）
+class _EditPluginGroupsDialog extends StatefulWidget {
+  const _EditPluginGroupsDialog({
+    required this.pluginName,
+    required this.currentGroups,
+    required this.allExistingGroups,
+  });
+
+  final String pluginName;
+  final List<String> currentGroups;
+  final List<String> allExistingGroups;
+
+  @override
+  State<_EditPluginGroupsDialog> createState() => _EditPluginGroupsDialogState();
+}
+
+class _EditPluginGroupsDialogState extends State<_EditPluginGroupsDialog> {
+  final _newGroupCtrl = TextEditingController();
+  late final Set<String> _selected;
+  late final List<String> _available;
+
+  @override
+  void initState() {
+    super.initState();
+    _selected = widget.currentGroups.toSet();
+    _available = <String>{
+      '主力影视',
+      '追剧常用',
+      '动漫专线',
+      '备用源',
+      ...widget.allExistingGroups,
+      ...widget.currentGroups,
+    }.toList();
+  }
+
+  @override
+  void dispose() {
+    _newGroupCtrl.dispose();
+    super.dispose();
+  }
+
+  void _addCustomGroup() {
+    final name = _newGroupCtrl.text.trim();
+    if (name.isEmpty) return;
+    setState(() {
+      if (!_available.contains(name)) _available.add(name);
+      _selected.add(name);
+      _newGroupCtrl.clear();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('设置分组：${widget.pluginName}'),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const Text(
+              '一个播放源可同时归属多个分组；在「发现 → 片源直览」中可直接按分组只看你挑选的好源。',
+              style: TextStyle(fontSize: 12.5),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _available.map((g) {
+                final checked = _selected.contains(g);
+                return FilterChip(
+                  label: Text(g),
+                  selected: checked,
+                  onSelected: (v) {
+                    setState(() {
+                      if (v) {
+                        _selected.add(g);
+                      } else {
+                        _selected.remove(g);
+                      }
+                    });
+                  },
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: TextField(
+                    key: const Key('new_group_name_field'),
+                    controller: _newGroupCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '新建分组名',
+                      hintText: '例如：高清无广、国漫专用',
+                    ),
+                    onSubmitted: (_) => _addCustomGroup(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.tonal(
+                  onPressed: _addCustomGroup,
+                  child: const Text('添加'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('save_plugin_groups_button'),
+          onPressed: () => Navigator.of(context).pop(_selected.toList()),
+          child: const Text('保存分组'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 一键批量并发测活弹窗（实时显示进度、延迟与状态，支持一键禁用全部失效/超时源）
+class _BatchHealthCheckDialog extends ConsumerStatefulWidget {
+  const _BatchHealthCheckDialog({required this.targets});
+
+  final List<PluginManifest> targets;
+
+  @override
+  ConsumerState<_BatchHealthCheckDialog> createState() => _BatchHealthCheckDialogState();
+}
+
+class _BatchHealthCheckDialogState extends ConsumerState<_BatchHealthCheckDialog> {
+  bool _running = true;
+  PluginHealthProgress? _progress;
+  List<PluginHealthReport> _reports = const <PluginHealthReport>[];
+
+  @override
+  void initState() {
+    super.initState();
+    Future<void>.microtask(_runCheck);
+  }
+
+  Future<void> _runCheck() async {
+    final checker = ref.read(pluginHealthCheckerProvider);
+    final reports = await checker.checkBatch(
+      widget.targets,
+      dio: ref.read(dioProvider),
+      sniffer: ref.read(mediaStreamSnifferProvider),
+      onProgress: (p) {
+        if (mounted) {
+          setState(() => _progress = p);
+        }
+      },
+    );
+
+    ref.read(pluginHealthMapProvider.notifier).putAll(reports);
+    if (!mounted) return;
+    setState(() {
+      _running = false;
+      _reports = reports;
+    });
+  }
+
+  Future<void> _disableFailedSources() async {
+    final failedIds = _reports
+        .where((r) => r.status.isFailure)
+        .map((r) => r.pluginId)
+        .toList();
+    if (failedIds.isEmpty) return;
+    await ref.read(installedPluginsProvider.notifier).setEnabledBatch(failedIds, false);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已自动禁用 ${failedIds.length} 条超时/异常播放源')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final healthyCount = _reports.where((r) => r.status == PluginHealthStatus.healthy).length;
+    final failedCount = _reports.where((r) => r.status.isFailure).length;
+
+    return AlertDialog(
+      title: Text('批量测活（共 ${widget.targets.length} 条源）'),
+      content: SizedBox(
+        width: 560,
+        height: 420,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (_running) ...<Widget>[
+              LinearProgressIndicator(value: _progress?.ratio),
+              const SizedBox(height: 8),
+              Text(
+                _progress == null
+                    ? '正在并发探测播放源响应速度与分类...'
+                    : '已测 ${_progress!.completed} / ${_progress!.total} · 可用 ${_progress!.healthyCount} · 异常 ${_progress!.failedCount}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+            ] else ...<Widget>[
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  '测活完成：可用 $healthyCount 条 · 无结果 ${_reports.length - healthyCount - failedCount} 条 · 超时/异常 $failedCount 条（已按响应速度排序）',
+                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            Expanded(
+              child: _reports.isEmpty && _running
+                  ? const Center(child: CircularProgressIndicator())
+                  : ListView.separated(
+                      itemCount: _reports.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final r = _reports[index];
+                        final statusColor = switch (r.status) {
+                          PluginHealthStatus.healthy => Colors.greenAccent,
+                          PluginHealthStatus.empty => Colors.amber,
+                          PluginHealthStatus.timeout || PluginHealthStatus.error =>
+                            Colors.redAccent,
+                        };
+                        return ListTile(
+                          dense: true,
+                          leading: Icon(
+                            r.status == PluginHealthStatus.healthy
+                                ? Icons.check_circle_rounded
+                                : r.status == PluginHealthStatus.empty
+                                    ? Icons.help_outline_rounded
+                                    : Icons.error_outline_rounded,
+                            color: statusColor,
+                            size: 20,
+                          ),
+                          title: Text(
+                            r.pluginName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            r.message,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: Text(
+                            '${r.latencyMs} ms',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: statusColor,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        if (!_running && failedCount > 0)
+          FilledButton.tonalIcon(
+            key: const Key('disable_failed_sources_button'),
+            onPressed: _disableFailedSources,
+            icon: const Icon(Icons.block_rounded, size: 18),
+            label: Text('一键禁用异常源 ($failedCount)'),
+          ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(_running ? '后台运行并关闭' : '完成'),
         ),
       ],
     );

@@ -4,6 +4,7 @@ import '../../../core/models/media_models.dart';
 import '../../../core/providers/storage_providers.dart';
 import '../../catalog/providers/catalog_providers.dart';
 import '../data/github_repo_importer.dart';
+import '../data/plugin_health_checker.dart';
 import '../data/plugin_storage_service.dart';
 import '../data/plugin_update_manager.dart';
 import '../domain/media_provider.dart';
@@ -19,6 +20,32 @@ import '../engines/xpath_engine.dart';
 /// 全局 GitHub 规则仓库一键导入引擎 Provider（支持测试注入）
 final githubRepoImporterProvider = Provider<GitHubRepoRuleImporter>(
   (ref) => const GitHubRepoRuleImporter(),
+);
+
+/// 全局插件批量测活器 Provider（支持测试注入）
+final pluginHealthCheckerProvider = Provider<PluginHealthChecker>(
+  (ref) => const PluginHealthChecker(),
+);
+
+/// 会话级插件测活结果缓存（供插件卡片展示实时延迟与健康状态）
+class PluginHealthMapNotifier extends Notifier<Map<String, PluginHealthReport>> {
+  @override
+  Map<String, PluginHealthReport> build() => const <String, PluginHealthReport>{};
+
+  void putAll(List<PluginHealthReport> reports) {
+    final next = Map<String, PluginHealthReport>.from(state);
+    for (final r in reports) {
+      next[r.pluginId] = r;
+    }
+    state = next;
+  }
+
+  void clear() => state = const <String, PluginHealthReport>{};
+}
+
+final pluginHealthMapProvider =
+    NotifierProvider<PluginHealthMapNotifier, Map<String, PluginHealthReport>>(
+  PluginHealthMapNotifier.new,
 );
 
 /// 全局无头 WebView 媒体流嗅探器 Provider（支持测试替换）
@@ -47,6 +74,24 @@ class InstalledPluginsNotifier extends AsyncNotifier<List<PluginManifest>> {
   Future<void> toggleEnabled(String id, bool enabled) async {
     final storage = await ref.read(pluginStorageServiceProvider.future);
     final next = await storage.toggleEnabled(id, enabled);
+    state = AsyncData<List<PluginManifest>>(next);
+  }
+
+  Future<void> setEnabledBatch(Iterable<String> ids, bool enabled) async {
+    final storage = await ref.read(pluginStorageServiceProvider.future);
+    final next = await storage.setEnabledBatch(ids, enabled);
+    state = AsyncData<List<PluginManifest>>(next);
+  }
+
+  Future<void> updateGroups(String id, List<String> groups) async {
+    final storage = await ref.read(pluginStorageServiceProvider.future);
+    final next = await storage.updateGroups(id, groups);
+    state = AsyncData<List<PluginManifest>>(next);
+  }
+
+  Future<void> removeGroupTag(String groupName) async {
+    final storage = await ref.read(pluginStorageServiceProvider.future);
+    final next = await storage.removeGroupTag(groupName);
     state = AsyncData<List<PluginManifest>>(next);
   }
 
@@ -145,6 +190,49 @@ final activeMediaProvidersProvider = Provider<List<MediaProvider>>((ref) {
 
   providers.sort((a, b) => a.priority.compareTo(b.priority));
   return providers;
+});
+
+/// 所有已创建的自定义插件分组名称列表（按名称去重排序）
+final pluginGroupNamesProvider = Provider<List<String>>((ref) {
+  final plugins = ref.watch(installedPluginsProvider).asData?.value ?? const <PluginManifest>[];
+  final set = <String>{};
+  for (final p in plugins) {
+    for (final g in p.groups) {
+      final trimmed = g.trim();
+      if (trimmed.isNotEmpty) set.add(trimmed);
+    }
+  }
+  final list = set.toList()..sort();
+  return list;
+});
+
+/// 支持「片源直览」的已启用源及其所属分组元数据
+class BrowsableSourceInfo {
+  const BrowsableSourceInfo({
+    required this.provider,
+    required this.groups,
+  });
+
+  final BrowsableMediaProvider provider;
+  final List<String> groups;
+}
+
+final browsableSourcesProvider = Provider<List<BrowsableSourceInfo>>((ref) {
+  final plugins = ref.watch(installedPluginsProvider).asData?.value ?? const <PluginManifest>[];
+  final providers = ref.watch(activeMediaProvidersProvider);
+  final groupMap = <String, List<String>>{
+    for (final p in plugins) p.id: p.groups,
+  };
+
+  return providers
+      .whereType<BrowsableMediaProvider>()
+      .map(
+        (p) => BrowsableSourceInfo(
+          provider: p,
+          groups: groupMap[p.id] ?? const <String>[],
+        ),
+      )
+      .toList();
 });
 
 /// 并发调度所有已激活播放源进行关键词直搜（供详情页多源匹配与搜索页直搜共用）

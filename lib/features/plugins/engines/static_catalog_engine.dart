@@ -3,7 +3,7 @@ import '../domain/media_provider.dart';
 import '../domain/plugin_models.dart';
 
 /// 内置静态直连片源引擎（用于开源公共版权影院 / 本地测试验证，零外部刮削依赖）
-class StaticCatalogPluginEngine implements MediaProvider {
+class StaticCatalogPluginEngine implements BrowsableMediaProvider {
   StaticCatalogPluginEngine({required this.manifest});
 
   final PluginManifest manifest;
@@ -47,6 +47,27 @@ class StaticCatalogPluginEngine implements MediaProvider {
       results.add(_parseItem(raw));
     }
     return results;
+  }
+
+  @override
+  Future<List<ProviderCategory>> fetchCategories() async {
+    return const <ProviderCategory>[
+      ProviderCategory(id: '', name: '最新更新'),
+      ProviderCategory(id: 'movie', name: '开源电影'),
+    ];
+  }
+
+  @override
+  Future<ProviderBrowsePage> browseCategory({
+    String categoryId = '',
+    int page = 1,
+  }) async {
+    if (page > 1) {
+      return ProviderBrowsePage(items: const <ProviderMediaMatch>[], page: page, hasMore: false);
+    }
+    final rawItems = manifest.config['items'] as List<dynamic>? ?? const <dynamic>[];
+    final items = rawItems.whereType<Map<String, dynamic>>().map(_parseItem).toList();
+    return ProviderBrowsePage(items: items, page: 1, hasMore: false);
   }
 
   @override

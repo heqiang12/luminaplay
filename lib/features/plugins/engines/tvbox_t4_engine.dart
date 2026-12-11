@@ -12,7 +12,7 @@ import 'webview_media_sniffer.dart';
 /// - 搜索：GET {baseUrl}?wd={keyword}&quick=false&pg=1(&ext=...)
 /// - 详情：GET {baseUrl}?ac=detail&ids={vod_id}(&ext=...)
 /// - 解析：GET {baseUrl}?play={rawUrl}&flag={flag}(&ext=...)，返回 {url, parse, header}
-class TvBoxT4PluginEngine implements MediaProvider {
+class TvBoxT4PluginEngine implements BrowsableMediaProvider {
   TvBoxT4PluginEngine({
     required this.manifest,
     required this.dio,
@@ -36,6 +36,85 @@ class TvBoxT4PluginEngine implements MediaProvider {
   int get priority => manifest.priority;
 
   String get _extParam => (manifest.config['ext'] ?? '').toString().trim();
+
+  @override
+  Future<List<ProviderCategory>> fetchCategories() async {
+    if (manifest.baseUrl.isEmpty) return const <ProviderCategory>[];
+    final url = _buildT4Url(<String, String>{
+      if (_extParam.isNotEmpty) 'ext': _extParam,
+    });
+    final response = await dio.get<dynamic>(
+      url,
+      options: Options(headers: manifest.headers),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('T4 远程源 ${manifest.name} 获取分类失败 (HTTP ${response.statusCode})');
+    }
+
+    final data = _decodeJsonMap(response.data);
+    final categories = <ProviderCategory>[
+      const ProviderCategory(id: '', name: '最新更新'),
+    ];
+    final seenIds = <String>{''};
+    final rawClass = data['class'] as List<dynamic>? ?? const <dynamic>[];
+    for (final item in rawClass.whereType<Map<dynamic, dynamic>>()) {
+      final cid = (item['type_id'] ?? item['id'] ?? '').toString().trim();
+      final cname = (item['type_name'] ?? item['name'] ?? '').toString().trim();
+      if (cid.isNotEmpty && cname.isNotEmpty && seenIds.add(cid)) {
+        categories.add(ProviderCategory(id: cid, name: cname));
+      }
+    }
+    return categories;
+  }
+
+  @override
+  Future<ProviderBrowsePage> browseCategory({
+    String categoryId = '',
+    int page = 1,
+  }) async {
+    if (manifest.baseUrl.isEmpty) {
+      return ProviderBrowsePage(items: const <ProviderMediaMatch>[], page: page);
+    }
+
+    final params = <String, String>{
+      if (_extParam.isNotEmpty) 'ext': _extParam,
+    };
+    if (categoryId.trim().isNotEmpty) {
+      params['ac'] = 'detail';
+      params['t'] = categoryId.trim();
+      params['pg'] = '$page';
+    } else if (page > 1) {
+      params['ac'] = 'detail';
+      params['pg'] = '$page';
+    }
+
+    final url = _buildT4Url(params);
+    final response = await dio.get<dynamic>(
+      url,
+      options: Options(headers: manifest.headers),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('T4 远程源 ${manifest.name} 拉取片单失败 (HTTP ${response.statusCode})');
+    }
+
+    final data = _decodeJsonMap(response.data);
+    final list = data['list'] as List<dynamic>? ?? const <dynamic>[];
+    final items = list
+        .whereType<Map<String, dynamic>>()
+        .map(_parseVodItem)
+        .whereType<ProviderMediaMatch>()
+        .toList();
+    final pageCount = (data['pagecount'] is num)
+        ? (data['pagecount'] as num).toInt()
+        : int.tryParse(data['pagecount']?.toString() ?? '') ??
+            (categoryId.trim().isNotEmpty && items.length >= 10 ? page + 1 : page);
+
+    return ProviderBrowsePage(
+      items: items,
+      page: page,
+      hasMore: page < pageCount && items.isNotEmpty,
+    );
+  }
 
   @override
   Future<List<ProviderMediaMatch>> search(String keyword) async {

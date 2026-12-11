@@ -83,7 +83,11 @@ class PluginStorageService {
     if (idx >= 0) {
       final existing = current[idx];
       current[idx] = preserveLocalState
-          ? incoming.copyWith(enabled: existing.enabled, priority: existing.priority)
+          ? incoming.copyWith(
+              enabled: existing.enabled,
+              priority: existing.priority,
+              groups: existing.groups,
+            )
           : incoming;
     } else {
       current.add(incoming);
@@ -118,7 +122,10 @@ class PluginStorageService {
     for (final incoming in toImport) {
       final idx = current.indexWhere((e) => e.id == incoming.id);
       if (idx >= 0) {
-        current[idx] = incoming;
+        final existing = current[idx];
+        current[idx] = incoming.groups.isEmpty && existing.groups.isNotEmpty
+            ? incoming.copyWith(groups: existing.groups)
+            : incoming;
       } else {
         current.add(incoming);
       }
@@ -131,6 +138,49 @@ class PluginStorageService {
     final current = await loadAll();
     final updated = current
         .map((e) => e.id == pluginId ? e.copyWith(enabled: enabled) : e)
+        .toList();
+    await saveAll(updated);
+    return updated;
+  }
+
+  /// 批量启停指定插件集合（用于按分组一键启用/禁用、一键禁用测活失败源）
+  Future<List<PluginManifest>> setEnabledBatch(
+    Iterable<String> pluginIds,
+    bool enabled,
+  ) async {
+    final targetSet = pluginIds.toSet();
+    final current = await loadAll();
+    final updated = current
+        .map((e) => targetSet.contains(e.id) ? e.copyWith(enabled: enabled) : e)
+        .toList();
+    await saveAll(updated);
+    return updated;
+  }
+
+  /// 更新单条规则的自定义分组标签列表（自动去重清洗）
+  Future<List<PluginManifest>> updateGroups(
+    String pluginId,
+    List<String> groups,
+  ) async {
+    final cleaned = groups.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList();
+    final current = await loadAll();
+    final updated = current
+        .map((e) => e.id == pluginId ? e.copyWith(groups: cleaned) : e)
+        .toList();
+    await saveAll(updated);
+    return updated;
+  }
+
+  /// 从所有规则中移除某个自定义分组标签（不删除规则本身）
+  Future<List<PluginManifest>> removeGroupTag(String groupName) async {
+    final target = groupName.trim();
+    final current = await loadAll();
+    final updated = current
+        .map(
+          (e) => e.groups.contains(target)
+              ? e.copyWith(groups: e.groups.where((g) => g != target).toList())
+              : e,
+        )
         .toList();
     await saveAll(updated);
     return updated;

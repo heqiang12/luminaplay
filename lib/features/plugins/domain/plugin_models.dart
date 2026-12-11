@@ -56,6 +56,7 @@ class PluginManifest {
     this.description = '',
     this.enabled = true,
     this.priority = 100,
+    this.groups = const <String>[],
     this.headers = const <String, String>{},
     this.playHeaders = const <String, String>{},
     this.config = const <String, dynamic>{},
@@ -72,6 +73,7 @@ class PluginManifest {
   final String description;
   final bool enabled;
   final int priority;
+  final List<String> groups;
   final Map<String, String> headers;
   final Map<String, String> playHeaders;
   final Map<String, dynamic> config;
@@ -88,6 +90,7 @@ class PluginManifest {
     String? description,
     bool? enabled,
     int? priority,
+    List<String>? groups,
     Map<String, String>? headers,
     Map<String, String>? playHeaders,
     Map<String, dynamic>? config,
@@ -104,6 +107,7 @@ class PluginManifest {
       description: description ?? this.description,
       enabled: enabled ?? this.enabled,
       priority: priority ?? this.priority,
+      groups: groups ?? this.groups,
       headers: headers ?? this.headers,
       playHeaders: playHeaders ?? this.playHeaders,
       config: config ?? this.config,
@@ -122,6 +126,7 @@ class PluginManifest {
         'baseUrl': baseUrl,
         'enabled': enabled,
         'priority': priority,
+        'groups': groups,
         'headers': headers,
         'playHeaders': playHeaders,
         'config': config,
@@ -209,6 +214,11 @@ class PluginManifest {
       description: (json['description'] ?? '').toString(),
       enabled: json['enabled'] is bool ? json['enabled'] as bool : true,
       priority: (json['priority'] is num) ? (json['priority'] as num).toInt() : 100,
+      groups: (json['groups'] as List<dynamic>? ?? const <dynamic>[])
+          .map((e) => e.toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toSet()
+          .toList(),
       headers: parseStringMap(json['headers']),
       playHeaders: parseStringMap(json['playHeaders']),
       config: json['config'] is Map<String, dynamic>
