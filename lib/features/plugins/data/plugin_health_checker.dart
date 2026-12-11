@@ -7,6 +7,8 @@ import '../domain/media_provider.dart';
 import '../domain/plugin_models.dart';
 import '../engines/cms_json_engine.dart';
 import '../engines/js_rule_engine.dart';
+import '../engines/quark_cloud_client.dart';
+import '../engines/quark_pan_search_engine.dart';
 import '../engines/static_catalog_engine.dart';
 import '../engines/tvbox_t4_engine.dart';
 import '../engines/webdav_alist_provider.dart';
@@ -83,6 +85,12 @@ class PluginHealthChecker {
         return TvBoxT4PluginEngine(manifest: manifest, dio: dio, sniffer: sniffer);
       case PluginEngineType.jsRule:
         return JsRulePluginEngine(manifest: manifest, dio: dio, sniffer: sniffer);
+      case PluginEngineType.quarkPanSearch:
+        return QuarkPanSearchPluginEngine(
+          manifest: manifest,
+          dio: dio,
+          quarkClient: QuarkCloudClient(dio: dio, cookie: ''),
+        );
       case PluginEngineType.staticCatalog:
         return StaticCatalogPluginEngine(manifest: manifest);
       case PluginEngineType.alistWebdav:

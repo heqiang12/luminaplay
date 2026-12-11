@@ -14,6 +14,8 @@ import '../domain/media_provider.dart';
 import '../domain/plugin_models.dart';
 import '../engines/cms_json_engine.dart';
 import '../engines/js_rule_engine.dart';
+import '../engines/quark_cloud_client.dart';
+import '../engines/quark_pan_search_engine.dart';
 import '../engines/static_catalog_engine.dart';
 import '../engines/tvbox_t4_engine.dart';
 import '../engines/webdav_alist_provider.dart';
@@ -454,6 +456,7 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                             PluginEngineType.xpath => 'XP',
                             PluginEngineType.tvboxT4 => 'T4',
                             PluginEngineType.jsRule => 'JS',
+                            PluginEngineType.quarkPanSearch => '夸克',
                             PluginEngineType.staticCatalog => 'CC',
                             PluginEngineType.alistWebdav => '网盘',
                             PluginEngineType.cmsJson => 'CMS',
@@ -1190,6 +1193,12 @@ class _RuleTesterDialogState extends State<_RuleTesterDialog> {
           manifest: manifest,
           dio: widget.dio,
           sniffer: widget.sniffer,
+        );
+      case PluginEngineType.quarkPanSearch:
+        return QuarkPanSearchPluginEngine(
+          manifest: manifest,
+          dio: widget.dio,
+          quarkClient: QuarkCloudClient(dio: widget.dio, cookie: ''),
         );
       case PluginEngineType.staticCatalog:
         return StaticCatalogPluginEngine(manifest: manifest);

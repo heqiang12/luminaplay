@@ -7,6 +7,7 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/providers/storage_providers.dart';
 import '../../../core/storage/app_settings.dart';
 import '../../catalog/providers/catalog_providers.dart';
+import '../../plugins/engines/quark_cloud_client.dart';
 import '../data/app_update_service.dart';
 import '../providers/update_providers.dart';
 
@@ -24,8 +25,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   final _tmdbImgBaseCtrl = TextEditingController();
   final _bgmBaseCtrl = TextEditingController();
   final _updateMirrorCtrl = TextEditingController();
+  final _quarkCookieCtrl = TextEditingController();
+  final _quarkTempFolderCtrl = TextEditingController();
   bool _initialized = false;
   bool _checkingAppUpdate = false;
+  bool _obscureQuarkCookie = true;
+  bool _verifyingQuark = false;
+  bool _clearingQuarkTemp = false;
+  QuarkAccountInfo? _quarkAccountInfo;
 
   @override
   void dispose() {
@@ -34,6 +41,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _tmdbImgBaseCtrl.dispose();
     _bgmBaseCtrl.dispose();
     _updateMirrorCtrl.dispose();
+    _quarkCookieCtrl.dispose();
+    _quarkTempFolderCtrl.dispose();
     super.dispose();
   }
 
@@ -45,6 +54,112 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _tmdbImgBaseCtrl.text = settings.tmdbImageBase;
     _bgmBaseCtrl.text = settings.bangumiApiBase;
     _updateMirrorCtrl.text = settings.updateMirrorPrefix;
+    _quarkCookieCtrl.text = settings.quarkCookie;
+    _quarkTempFolderCtrl.text = settings.quarkTempFolder;
+  }
+
+  Future<void> _saveQuarkConfig(AppSettings current) async {
+    final next = current.copyWith(
+      quarkCookie: _quarkCookieCtrl.text.trim(),
+      quarkTempFolder: _quarkTempFolderCtrl.text.trim().isEmpty
+          ? QuarkCloudClient.defaultTempFolderName
+          : _quarkTempFolderCtrl.text.trim(),
+    );
+    await ref.read(appSettingsProvider.notifier).updateSettings(next);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('夸克网盘直连配置已保存，已自动启用个人盘与分享直解')),
+      );
+    }
+  }
+
+  Future<void> _verifyQuarkAccount(AppSettings current) async {
+    final cookie = _quarkCookieCtrl.text.trim();
+    if (cookie.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先粘贴夸克网盘 Cookie')),
+      );
+      return;
+    }
+    setState(() => _verifyingQuark = true);
+    try {
+      // 校验前先同步保存，确保全局生效
+      if (cookie != current.quarkCookie) {
+        await ref.read(appSettingsProvider.notifier).updateSettings(
+              current.copyWith(
+                quarkCookie: cookie,
+                quarkTempFolder: _quarkTempFolderCtrl.text.trim().isEmpty
+                    ? QuarkCloudClient.defaultTempFolderName
+                    : _quarkTempFolderCtrl.text.trim(),
+              ),
+            );
+      }
+      final client = QuarkCloudClient(
+        dio: ref.read(dioProvider),
+        cookie: cookie,
+        tempFolderName: _quarkTempFolderCtrl.text.trim().isEmpty
+            ? QuarkCloudClient.defaultTempFolderName
+            : _quarkTempFolderCtrl.text.trim(),
+        maxTempFiles: current.quarkMaxTempFiles,
+        preferOriginalStream: current.quarkPreferOriginal,
+      );
+      final info = await client.verifyAccount();
+      if (!mounted) return;
+      setState(() {
+        _quarkAccountInfo = info;
+        _verifyingQuark = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '夸克账号验证成功：${info.nickname}（${info.memberLabel}）'
+            '${info.capacitySummary.isNotEmpty ? ' · ${info.capacitySummary}' : ''}',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _verifyingQuark = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$e')),
+      );
+    }
+  }
+
+  Future<void> _clearQuarkTemp(AppSettings current) async {
+    final cookie = _quarkCookieCtrl.text.trim();
+    if (cookie.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先填写夸克 Cookie')),
+      );
+      return;
+    }
+    setState(() => _clearingQuarkTemp = true);
+    try {
+      final client = QuarkCloudClient(
+        dio: ref.read(dioProvider),
+        cookie: cookie,
+        tempFolderName: _quarkTempFolderCtrl.text.trim().isEmpty
+            ? QuarkCloudClient.defaultTempFolderName
+            : _quarkTempFolderCtrl.text.trim(),
+      );
+      final removed = await client.clearTempFolder();
+      if (!mounted) return;
+      setState(() => _clearingQuarkTemp = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            removed > 0 ? '已清理临时播放目录内 $removed 个缓存文件' : '临时播放目录当前为空',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _clearingQuarkTemp = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('清理失败：$e')),
+      );
+    }
   }
 
   Future<void> _saveUpdateMirror(AppSettings current) async {
@@ -277,6 +392,151 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               _bgmBaseCtrl.text = AppConstants.defaultBangumiApiBase;
                             },
                             child: const Text('恢复默认地址'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 14),
+
+              // 1.5 夸克网盘直连（VIP 原画 4K / 个人盘搜索 / 网盘影视分享直解）
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          const Icon(Icons.cloud_done_rounded, color: Color(0xFF22D3EE)),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '夸克网盘直连（VIP 原画 4K / 网盘搜片）',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '填入夸克 Cookie 后，Windows 与 Android 双端直接免服务器解锁：① 个人夸克网盘置顶搜片原画播放；② 所有插件/JS/T4 源返回的夸克分享链接自动展开分集并转存原画秒播；③ 片库粘贴任意夸克分享链接即点即看。',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      if (_quarkAccountInfo != null) ...<Widget>[
+                        const SizedBox(height: 10),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context).colorScheme.primaryContainer.withAlpha(80),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            '已连接：${_quarkAccountInfo!.nickname} · ${_quarkAccountInfo!.memberLabel}'
+                            '${_quarkAccountInfo!.capacitySummary.isNotEmpty ? ' · ${_quarkAccountInfo!.capacitySummary}' : ''}',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      TextField(
+                        key: const Key('quark_cookie_field'),
+                        controller: _quarkCookieCtrl,
+                        obscureText: _obscureQuarkCookie,
+                        maxLines: 1,
+                        decoration: InputDecoration(
+                          labelText: '夸克网盘 Cookie',
+                          hintText: '浏览器打开 pan.quark.cn 登录后从开发者工具复制 Cookie',
+                          suffixIcon: IconButton(
+                            tooltip: _obscureQuarkCookie ? '显示 Cookie' : '隐藏 Cookie',
+                            icon: Icon(
+                              _obscureQuarkCookie
+                                  ? Icons.visibility_off_outlined
+                                  : Icons.visibility_outlined,
+                            ),
+                            onPressed: () =>
+                                setState(() => _obscureQuarkCookie = !_obscureQuarkCookie),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _quarkTempFolderCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '分享播放专属临时目录名',
+                          hintText: 'LuminaPlay临时播放',
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('优先 VIP 满速原画直链'),
+                        subtitle: const Text('开启直连原画文件（4K/杜比/多音轨），受限时自动回退转码流'),
+                        value: settings.quarkPreferOriginal,
+                        onChanged: (v) {
+                          ref
+                              .read(appSettingsProvider.notifier)
+                              .updateSettings(settings.copyWith(quarkPreferOriginal: v));
+                        },
+                      ),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('临时目录自动清理上限'),
+                        subtitle: const Text('超出上限自动删除最旧缓存文件，避免占用网盘空间'),
+                        trailing: DropdownButton<int>(
+                          value: const <int>[5, 10, 15, 30].contains(settings.quarkMaxTempFiles)
+                              ? settings.quarkMaxTempFiles
+                              : 15,
+                          items: const <int>[5, 10, 15, 30]
+                              .map((n) => DropdownMenuItem<int>(value: n, child: Text('$n 个文件')))
+                              .toList(),
+                          onChanged: (v) {
+                            if (v != null) {
+                              ref
+                                  .read(appSettingsProvider.notifier)
+                                  .updateSettings(settings.copyWith(quarkMaxTempFiles: v));
+                            }
+                          },
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        children: <Widget>[
+                          FilledButton.icon(
+                            key: const Key('save_quark_config_button'),
+                            onPressed: () => _saveQuarkConfig(settings),
+                            icon: const Icon(Icons.save_rounded),
+                            label: const Text('保存夸克配置'),
+                          ),
+                          FilledButton.tonalIcon(
+                            key: const Key('verify_quark_account_button'),
+                            onPressed: _verifyingQuark ? null : () => _verifyQuarkAccount(settings),
+                            icon: _verifyingQuark
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.verified_user_outlined),
+                            label: Text(_verifyingQuark ? '验证中...' : '验证账号 / VIP'),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('clear_quark_temp_button'),
+                            onPressed: _clearingQuarkTemp ? null : () => _clearQuarkTemp(settings),
+                            icon: const Icon(Icons.cleaning_services_outlined),
+                            label: Text(_clearingQuarkTemp ? '清理中...' : '清空临时目录'),
                           ),
                         ],
                       ),

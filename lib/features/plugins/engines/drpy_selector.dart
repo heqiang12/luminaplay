@@ -15,6 +15,8 @@ class DrpySelector {
   static final RegExp _eqRe = RegExp(r':eq\((-?\d+)\)$');
   static final RegExp _ltRe = RegExp(r':lt\((\d+)\)$');
   static final RegExp _gtRe = RegExp(r':gt\((\d+)\)$');
+  static final RegExp _midPseudoDescendantRe =
+      RegExp(r'^(.+?(?::(?:eq|lt|gt)\(-?\d+\))+)\s+(.+)$');
   static final RegExp _attrNameRe = RegExp(r'^[a-zA-Z][a-zA-Z0-9_-]*$');
 
   /// 解析列表，返回每个匹配节点的 `outerHtml`
@@ -192,32 +194,62 @@ class DrpySelector {
       seg = seg.substring(0, excludeIdx).trim();
     }
 
-    int? eqIndex;
-    int? ltLimit;
-    int? gtOffset;
+    // 兼容在后代空格选择器中嵌套 Jsoup 伪类（如 `.module-play-list:eq(1) a`）
+    final midMatch = _midPseudoDescendantRe.firstMatch(seg);
+    if (midMatch != null) {
+      final leftSeg = midMatch.group(1)!.trim();
+      final rightSeg = midMatch.group(2)!.trim();
+      final parents = _querySegment(context, leftSeg);
+      final collected = <Element>[];
+      for (final p in parents) {
+        collected.addAll(_querySegment(p, rightSeg));
+      }
+      if (excludeSelector != null && excludeSelector.isNotEmpty) {
+        return collected.map((el) {
+          final cloned = el.clone(true);
+          try {
+            for (final drop in cloned.querySelectorAll(excludeSelector!)) {
+              drop.remove();
+            }
+          } catch (_) {}
+          return cloned;
+        }).toList();
+      }
+      return collected;
+    }
 
-    final eqMatch = _eqRe.firstMatch(seg);
-    if (eqMatch != null) {
-      eqIndex = int.tryParse(eqMatch.group(1)!);
-      seg = seg.substring(0, eqMatch.start).trim();
-    } else {
+    // 支持连续链式伪类切片（如 DRPY 模板高频写法 `li:gt(1):lt(8)`、`li:gt(0):eq(2)`）
+    final filters = <({String op, int value})>[];
+    while (true) {
+      final eqMatch = _eqRe.firstMatch(seg);
+      if (eqMatch != null) {
+        final v = int.tryParse(eqMatch.group(1)!);
+        if (v != null) filters.add((op: 'eq', value: v));
+        seg = seg.substring(0, eqMatch.start).trim();
+        continue;
+      }
       final ltMatch = _ltRe.firstMatch(seg);
       if (ltMatch != null) {
-        ltLimit = int.tryParse(ltMatch.group(1)!);
+        final v = int.tryParse(ltMatch.group(1)!);
+        if (v != null) filters.add((op: 'lt', value: v));
         seg = seg.substring(0, ltMatch.start).trim();
-      } else {
-        final gtMatch = _gtRe.firstMatch(seg);
-        if (gtMatch != null) {
-          gtOffset = int.tryParse(gtMatch.group(1)!);
-          seg = seg.substring(0, gtMatch.start).trim();
-        } else {
-          final commaMatch = _trailingIndexRe.firstMatch(seg);
-          if (commaMatch != null) {
-            eqIndex = int.tryParse(commaMatch.group(2)!);
-            seg = commaMatch.group(1)!.trim();
-          }
-        }
+        continue;
       }
+      final gtMatch = _gtRe.firstMatch(seg);
+      if (gtMatch != null) {
+        final v = int.tryParse(gtMatch.group(1)!);
+        if (v != null) filters.add((op: 'gt', value: v));
+        seg = seg.substring(0, gtMatch.start).trim();
+        continue;
+      }
+      final commaMatch = _trailingIndexRe.firstMatch(seg);
+      if (commaMatch != null) {
+        final v = int.tryParse(commaMatch.group(2)!);
+        if (v != null) filters.add((op: 'eq', value: v));
+        seg = commaMatch.group(1)!.trim();
+        continue;
+      }
+      break;
     }
 
     if (seg.isEmpty) return const <Element>[];
@@ -244,15 +276,19 @@ class DrpySelector {
 
     if (found.isEmpty) return const <Element>[];
 
-    if (eqIndex != null) {
-      final idx = eqIndex < 0 ? found.length + eqIndex : eqIndex;
-      if (idx < 0 || idx >= found.length) return const <Element>[];
-      found = <Element>[found[idx]];
-    } else if (ltLimit != null) {
-      found = found.take(ltLimit).toList();
-    } else if (gtOffset != null) {
-      final start = gtOffset + 1;
-      found = start >= found.length ? const <Element>[] : found.sublist(start);
+    // 按原始从左到右顺序依次应用伪类切片
+    for (final f in filters.reversed) {
+      if (found.isEmpty) break;
+      if (f.op == 'eq') {
+        final idx = f.value < 0 ? found.length + f.value : f.value;
+        if (idx < 0 || idx >= found.length) return const <Element>[];
+        found = <Element>[found[idx]];
+      } else if (f.op == 'lt') {
+        found = f.value <= 0 ? const <Element>[] : found.take(f.value).toList();
+      } else if (f.op == 'gt') {
+        final start = f.value + 1;
+        found = start >= found.length ? const <Element>[] : found.sublist(start < 0 ? 0 : start);
+      }
     }
 
     if (excludeSelector != null && excludeSelector.isNotEmpty) {

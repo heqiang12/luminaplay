@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import '../../../core/models/media_models.dart';
 import '../domain/media_provider.dart';
 import '../domain/plugin_models.dart';
+import 'js_rule_engine.dart';
 import 'webview_media_sniffer.dart';
 
 /// TVBox type=4 远程 HTTP JSON API 引擎（Windows + Android 双端通用）
@@ -17,11 +18,15 @@ class TvBoxT4PluginEngine implements BrowsableMediaProvider {
     required this.manifest,
     required this.dio,
     this.sniffer,
+    this.quarkShareExpander,
+    this.quarkSharePlayer,
   });
 
   final PluginManifest manifest;
   final Dio dio;
   final MediaStreamSniffer? sniffer;
+  final QuarkShareExpandHook? quarkShareExpander;
+  final QuarkSharePlayHook? quarkSharePlayer;
 
   @override
   String get id => manifest.id;
@@ -170,9 +175,42 @@ class TvBoxT4PluginEngine implements BrowsableMediaProvider {
     final list = data['list'] as List<dynamic>? ?? const <dynamic>[];
     for (final item in list.whereType<Map<String, dynamic>>()) {
       final parsed = _parseVodItem(item);
-      if (parsed != null) return parsed;
+      if (parsed != null) return _maybeExpandQuarkRoutes(parsed);
     }
     return baseMatch;
+  }
+
+  Future<ProviderMediaMatch> _maybeExpandQuarkRoutes(ProviderMediaMatch match) async {
+    final expander = quarkShareExpander;
+    if (expander == null || match.routes.isEmpty) return match;
+    final nextRoutes = <PlayRoute>[];
+    var expandedAny = false;
+    for (final route in match.routes) {
+      final shareUrls = <String>[];
+      final normalEps = <EpisodeItem>[];
+      for (final ep in route.episodes) {
+        final raw = ep.playUrl.isNotEmpty ? ep.playUrl : ep.id;
+        final cleaned = raw.startsWith('push://') ? raw.substring(7).trim() : raw.trim();
+        if (cleaned.toLowerCase().contains('pan.quark.cn/s/')) {
+          shareUrls.add(cleaned);
+        } else {
+          normalEps.add(ep);
+        }
+      }
+      if (normalEps.isNotEmpty) {
+        nextRoutes.add(PlayRoute(name: route.name, episodes: normalEps));
+      }
+      for (final share in shareUrls) {
+        try {
+          final qr = await expander(share);
+          if (qr.isNotEmpty) {
+            expandedAny = true;
+            nextRoutes.addAll(qr);
+          }
+        } catch (_) {}
+      }
+    }
+    return expandedAny ? match.copyWith(routes: nextRoutes) : match;
   }
 
   @override
@@ -183,6 +221,13 @@ class TvBoxT4PluginEngine implements BrowsableMediaProvider {
     final rawPlayId = episode.playUrl.isNotEmpty ? episode.playUrl.trim() : episode.id.trim();
     if (rawPlayId.isEmpty) {
       throw Exception('剧集「${episode.title}」缺少有效播放标识');
+    }
+
+    if (quarkSharePlayer != null &&
+        (rawPlayId.startsWith('quark://') ||
+            rawPlayId.toLowerCase().contains('pan.quark.cn/s/'))) {
+      final qStream = await quarkSharePlayer!(episode);
+      if (qStream != null && qStream.url.isNotEmpty) return qStream;
     }
 
     // 从 episode.id ("flag::index::raw") 提取线路标识

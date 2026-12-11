@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,7 +9,11 @@ import '../../../core/providers/storage_providers.dart';
 import '../../../core/utils/formatters.dart';
 import '../../catalog/presentation/widgets/media_poster_card.dart';
 import '../../catalog/providers/catalog_providers.dart';
+import '../../detail/presentation/media_detail_page.dart';
+import '../../plugins/engines/quark_cloud_client.dart';
+import '../../plugins/engines/quark_drive_provider.dart';
 import '../../plugins/engines/webdav_alist_provider.dart';
+import '../../plugins/providers/plugin_providers.dart';
 
 /// 片库与网盘页面：观看历史 / 追剧收藏 / AList & WebDAV 网盘挂载兼容管理
 class LibraryPage extends ConsumerWidget {
@@ -202,8 +208,22 @@ class _FavoritesTab extends ConsumerWidget {
   }
 }
 
-class _CloudMountsTab extends ConsumerWidget {
+class _CloudMountsTab extends ConsumerStatefulWidget {
   const _CloudMountsTab();
+
+  @override
+  ConsumerState<_CloudMountsTab> createState() => _CloudMountsTabState();
+}
+
+class _CloudMountsTabState extends ConsumerState<_CloudMountsTab> {
+  final _shareUrlCtrl = TextEditingController();
+  bool _resolvingShare = false;
+
+  @override
+  void dispose() {
+    _shareUrlCtrl.dispose();
+    super.dispose();
+  }
 
   Future<void> _showMountDialog(
     BuildContext context,
@@ -219,9 +239,83 @@ class _CloudMountsTab extends ConsumerWidget {
     }
   }
 
+  Future<void> _openQuarkShare() async {
+    final raw = _shareUrlCtrl.text.trim();
+    final parsedRef = QuarkCloudClient.parseShareUrl(raw);
+    if (parsedRef == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请粘贴有效的夸克分享链接（含 pan.quark.cn/s/...）')),
+      );
+      return;
+    }
+
+    final client = ref.read(quarkCloudClientProvider);
+    if (!client.hasCookie) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先到「设置中心 → 夸克网盘直连」填入夸克 Cookie')),
+      );
+      return;
+    }
+
+    setState(() => _resolvingShare = true);
+    try {
+      final detail = await client.resolveShareFiles(
+        parsedRef.canonicalUrl,
+        passcode: parsedRef.passcode,
+      );
+      final routes = await client.expandShareToRoutes(
+        parsedRef.canonicalUrl,
+        passcode: parsedRef.passcode,
+      );
+      if (!mounted) return;
+      setState(() => _resolvingShare = false);
+
+      if (routes.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('该夸克分享中未找到可播放视频文件')),
+        );
+        return;
+      }
+
+      final title = detail.title.isNotEmpty ? detail.title : '夸克分享 (${parsedRef.pwdId})';
+      final media = MediaItem(
+        uid: 'quark:share:${parsedRef.pwdId}',
+        category: MediaCategory.tv,
+        title: title,
+        overview: '来自夸克网盘分享直连：${parsedRef.canonicalUrl}',
+        metadataSource: 'quark_share',
+        directProviderId: QuarkShareDirectProvider.providerId,
+        directProviderItemId: parsedRef.canonicalUrl,
+      );
+      final match = ProviderMediaMatch(
+        providerId: QuarkShareDirectProvider.providerId,
+        providerName: '夸克分享直连',
+        providerKind: ProviderKind.cloudDrive,
+        itemId: parsedRef.canonicalUrl,
+        title: title,
+        remarks: '夸克原画 · ${detail.videoFiles.length} 个视频',
+        routes: routes,
+      );
+
+      unawaited(
+        context.push(
+          '/detail',
+          extra: MediaDetailRouteArgs(media: media, initialMatch: match),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _resolvingShare = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$e')),
+      );
+    }
+  }
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final mountsAsync = ref.watch(cloudMountsProvider);
+    final quarkClient = ref.watch(quarkCloudClientProvider);
     return mountsAsync.when(
       loading: () => const Center(child: CircularProgressIndicator()),
       error: (err, _) => Center(child: Text('加载网盘配置失败：$err')),
@@ -229,6 +323,93 @@ class _CloudMountsTab extends ConsumerWidget {
         return ListView(
           padding: const EdgeInsets.all(16),
           children: <Widget>[
+            // 1. 夸克分享链接直看卡片
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        const Icon(Icons.bolt_rounded, color: Color(0xFF22D3EE)),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '夸克分享链接直看（原画 4K）',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleSmall
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: (quarkClient.hasCookie
+                                    ? const Color(0xFF22C55E)
+                                    : const Color(0xFFF59E0B))
+                                .withAlpha(36),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            quarkClient.hasCookie ? '已配置 Cookie' : '未配置 Cookie',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: quarkClient.hasCookie
+                                  ? const Color(0xFF22C55E)
+                                  : const Color(0xFFF59E0B),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '粘贴任意夸克网盘分享链接（可带提取码），自动展开全部分集并转存原画播放，支持精确断点续播。',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('quark_share_url_field'),
+                      controller: _shareUrlCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '夸克分享链接 / 分享口令',
+                        hintText: 'https://pan.quark.cn/s/xxxxxxxxxxxx',
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: <Widget>[
+                        FilledButton.icon(
+                          key: const Key('open_quark_share_button'),
+                          onPressed: _resolvingShare ? null : _openQuarkShare,
+                          icon: _resolvingShare
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.play_arrow_rounded),
+                          label: Text(_resolvingShare ? '解析中...' : '立即解析播放'),
+                        ),
+                        if (!quarkClient.hasCookie)
+                          OutlinedButton.icon(
+                            onPressed: () => context.go('/settings'),
+                            icon: const Icon(Icons.settings_outlined, size: 16),
+                            label: const Text('去设置 Cookie'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            // 2. 网盘挂载管理卡片
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(14),
@@ -242,7 +423,7 @@ class _CloudMountsTab extends ConsumerWidget {
                         SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            '已完整兼容 AList / OpenList / 标准 WebDAV（并预留夸克原生协议位）。接入后，详情页将自动搜索网盘文件、按文件名识别季集，并置顶提供原画直连播放。',
+                            '已原生支持夸克网盘直连、AList / OpenList 与标准 WebDAV。接入后，详情页将自动置顶搜索网盘文件、识别季集并提供原画播放。',
                           ),
                         ),
                       ],
@@ -313,6 +494,33 @@ class _CloudMountsTab extends ConsumerWidget {
                           children: <Widget>[
                             TextButton(
                               onPressed: () async {
+                                if (m.protocol == CloudMountProtocol.quarkNative) {
+                                  try {
+                                    final cookie = m.secretToken.trim().isNotEmpty
+                                        ? m.secretToken.trim()
+                                        : ref.read(quarkCloudClientProvider).cookie;
+                                    final info = await QuarkCloudClient(
+                                      dio: ref.read(dioProvider),
+                                      cookie: cookie,
+                                    ).verifyAccount();
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            '夸克直连成功：${info.nickname}（${info.memberLabel}）',
+                                          ),
+                                        ),
+                                      );
+                                    }
+                                  } catch (e) {
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(content: Text('夸克测通失败：$e')),
+                                      );
+                                    }
+                                  }
+                                  return;
+                                }
                                 final ok = await WebDavAlistProvider(
                                   mount: m,
                                   dio: ref.read(dioProvider),
@@ -417,27 +625,33 @@ class _CloudMountFormDialogState extends State<_CloudMountFormDialog> {
               const SizedBox(height: 10),
               TextField(
                 controller: _nameCtrl,
-                decoration: const InputDecoration(
-                  labelText: '挂载名称',
-                  hintText: '如：我的夸克 (AList)',
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _urlCtrl,
                 decoration: InputDecoration(
-                  labelText: '服务地址',
-                  hintText: _protocol == CloudMountProtocol.alistApi
-                      ? 'http://192.168.1.2:5244'
-                      : 'https://dav.example.com/dav',
+                  labelText: '挂载名称',
+                  hintText: _protocol == CloudMountProtocol.quarkNative
+                      ? '如：我的夸克网盘'
+                      : '如：我的夸克 (AList)',
                 ),
               ),
+              if (_protocol != CloudMountProtocol.quarkNative) ...<Widget>[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _urlCtrl,
+                  decoration: InputDecoration(
+                    labelText: '服务地址',
+                    hintText: _protocol == CloudMountProtocol.alistApi
+                        ? 'http://192.168.1.2:5244'
+                        : 'https://dav.example.com/dav',
+                  ),
+                ),
+              ],
               const SizedBox(height: 10),
               TextField(
                 controller: _rootCtrl,
-                decoration: const InputDecoration(
-                  labelText: '影视根目录路径',
-                  hintText: '/quark/影视',
+                decoration: InputDecoration(
+                  labelText: _protocol == CloudMountProtocol.quarkNative
+                      ? '起始目录 FID（默认 0 为根目录）'
+                      : '影视根目录路径',
+                  hintText: _protocol == CloudMountProtocol.quarkNative ? '0' : '/quark/影视',
                 ),
               ),
               if (_protocol == CloudMountProtocol.webdav) ...<Widget>[
@@ -452,9 +666,11 @@ class _CloudMountFormDialogState extends State<_CloudMountFormDialog> {
                 controller: _tokenCtrl,
                 obscureText: true,
                 decoration: InputDecoration(
-                  labelText: _protocol == CloudMountProtocol.alistApi
-                      ? 'AList Token（可选）'
-                      : '密码 / Cookie（可选）',
+                  labelText: _protocol == CloudMountProtocol.quarkNative
+                      ? '夸克 Cookie（留空则复用设置中心全局 Cookie）'
+                      : (_protocol == CloudMountProtocol.alistApi
+                          ? 'AList Token（可选）'
+                          : '密码 / Cookie（可选）'),
                 ),
               ),
             ],
@@ -469,7 +685,9 @@ class _CloudMountFormDialogState extends State<_CloudMountFormDialog> {
         FilledButton(
           onPressed: () {
             final name = _nameCtrl.text.trim();
-            final url = _urlCtrl.text.trim();
+            final url = _protocol == CloudMountProtocol.quarkNative
+                ? QuarkCloudClient.defaultDriveApiBase
+                : _urlCtrl.text.trim();
             if (name.isEmpty || url.isEmpty) return;
             Navigator.of(context).pop(
               CloudMountConfig(
@@ -477,7 +695,9 @@ class _CloudMountFormDialogState extends State<_CloudMountFormDialog> {
                 name: name,
                 protocol: _protocol,
                 baseUrl: url,
-                rootPath: _rootCtrl.text.trim().isEmpty ? '/' : _rootCtrl.text.trim(),
+                rootPath: _rootCtrl.text.trim().isEmpty
+                    ? (_protocol == CloudMountProtocol.quarkNative ? '0' : '/')
+                    : _rootCtrl.text.trim(),
                 username: _userCtrl.text.trim(),
                 secretToken: _tokenCtrl.text.trim(),
                 enabled: existing?.enabled ?? true,

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
@@ -8,29 +9,41 @@ import 'package:quickjs_engine/quickjs_engine.dart';
 import '../../../core/models/media_models.dart';
 import '../domain/media_provider.dart';
 import '../domain/plugin_models.dart';
+import 'aes_cipher.dart';
 import 'drpy_selector.dart';
+import 'js_runtime_shims.dart';
 import 'tvbox_t4_engine.dart';
 import 'webview_media_sniffer.dart';
 
+/// 夸克分享链接可选解析钩子（由 QuarkCloudClient 注入，避免引擎间循环依赖）
+typedef QuarkShareExpandHook = Future<List<PlayRoute>> Function(String shareUrl);
+typedef QuarkSharePlayHook = Future<PlayStream?> Function(EpisodeItem episode);
+
 /// 跨平台 JS 规则引擎（基于内置 QuickJS-NG，Windows + Android 双端本地执行，无需服务器）
-/// 同时原生兼容两种生态：
-/// 1. DRPY2 规则（`var rule = { title, host, searchUrl, 一级, 二级, 搜索, lazy, play_parse, headers }`，支持选择器与 `js:` 代码块）
-/// 2. 标准 JS 规则脚本（导出 `search(keyword)`、`detail(id)`、`play(flag, id)` 函数）
+/// 原生兼容三大生态：
+/// 1. 完整版 DRPY2 规则（内置 14 套社区 `模板` 继承、`模板修改`、`hostJs` 动态域名、`预处理`、`class_parse` 动态分类、`$js.toString`、`CryptoJS`、`withHeaders`）
+/// 2. CatVodOpen 猫影视 JS 规则（`export default { init, home, homeVod, category, detail, play, search }` + `req` + `load` cheerio + `CryptoJS` + `_`）
+/// 3. 标准 JS 规则脚本（导出 `search(keyword)`、`detail(id)`、`play(flag, id)`、`categories()`、`list(catId, page)` 函数）
 class JsRulePluginEngine implements BrowsableMediaProvider {
   JsRulePluginEngine({
     required this.manifest,
     required this.dio,
     this.sniffer,
+    this.quarkShareExpander,
+    this.quarkSharePlayer,
     this.evalTimeout = const Duration(seconds: 15),
   });
 
   final PluginManifest manifest;
   final Dio dio;
   final MediaStreamSniffer? sniffer;
+  final QuarkShareExpandHook? quarkShareExpander;
+  final QuarkSharePlayHook? quarkSharePlayer;
   final Duration evalTimeout;
 
   String? _cachedScript;
   _ParsedJsMeta? _cachedMeta;
+  final Map<String, String> _kvStore = <String, String>{};
 
   @override
   String get id => manifest.id;
@@ -44,6 +57,8 @@ class JsRulePluginEngine implements BrowsableMediaProvider {
   @override
   int get priority => manifest.priority;
 
+  String get _extParam => (manifest.config['ext'] ?? '').toString().trim();
+
   @override
   Future<List<ProviderCategory>> fetchCategories() async {
     final meta = await _ensureLoaded();
@@ -52,10 +67,26 @@ class JsRulePluginEngine implements BrowsableMediaProvider {
     ];
     final seenIds = <String>{''};
 
-    // 1. 标准 JS 规则导出 `categories()`
+    // 1. CatVodOpen 规范：`home()` -> `{ class: [{ type_id, type_name }] }`
+    if (meta.hasCatVodHome) {
+      final raw = await _runCatVodCall(meta, 'home', const <dynamic>[]);
+      final decoded = _decodeJsonDeep(raw);
+      if (decoded is Map && decoded['class'] is List<dynamic>) {
+        for (final item in (decoded['class'] as List<dynamic>).whereType<Map<dynamic, dynamic>>()) {
+          final cid = (item['type_id'] ?? item['id'] ?? '').toString().trim();
+          final cname = (item['type_name'] ?? item['name'] ?? '').toString().trim();
+          if (cid.isNotEmpty && cname.isNotEmpty && seenIds.add(cid)) {
+            categories.add(ProviderCategory(id: cid, name: cname));
+          }
+        }
+      }
+      return categories;
+    }
+
+    // 2. 标准 JS 规则导出 `categories()`
     if (meta.hasStandardCategories) {
       final code = '''
-${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.script))}
+${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.normalizedScript))}
 return await categories();
 ''';
       final raw = await _evalJsWithBridge(
@@ -75,7 +106,7 @@ return await categories();
       return categories;
     }
 
-    // 2. DRPY2 规则：`class_name` + `class_url`（用 `&` 分隔）
+    // 3. DRPY2 规则：先取静态 `class_name` + `class_url`，若为空则执行 `class_parse` 动态抓取首页分类
     final rule = meta.drpyRule;
     if (rule != null) {
       final names = (rule['class_name'] ?? '').toString().split('&').map((e) => e.trim()).toList();
@@ -84,6 +115,29 @@ return await categories();
       for (var i = 0; i < count; i++) {
         if (names[i].isNotEmpty && urls[i].isNotEmpty && seenIds.add(urls[i])) {
           categories.add(ProviderCategory(id: urls[i], name: names[i]));
+        }
+      }
+
+      final classParse = (rule['class_parse'] ?? '').toString().trim();
+      if (categories.length <= 1 && classParse.isNotEmpty && meta.effectiveHost.isNotEmpty) {
+        final homeUrl = (rule['homeUrl'] ?? '/').toString().trim();
+        final targetUrl = DrpySelector.urljoin(
+          meta.effectiveHost,
+          homeUrl.isEmpty ? '/' : homeUrl,
+        );
+        try {
+          final html = await _httpRequest(
+            targetUrl,
+            headers: <String, String>{...manifest.headers, ...meta.ruleHeaders},
+          );
+          final parsed = _parseDrpyClassParse(html, classParse, meta.effectiveHost);
+          for (final cat in parsed) {
+            if (seenIds.add(cat.id)) {
+              categories.add(cat);
+            }
+          }
+        } catch (_) {
+          // 动态分类拉取失败时保留默认「最新更新」
         }
       }
     }
@@ -98,10 +152,41 @@ return await categories();
     final meta = await _ensureLoaded();
     final mergedHeaders = <String, String>{...manifest.headers, ...meta.ruleHeaders};
 
-    // 1. 标准 JS 规则导出 `list(catId, page)`
+    // 1. CatVodOpen 规范
+    if (meta.isCatVodModule) {
+      if (categoryId.trim().isEmpty && page == 1 && meta.hasCatVodHomeVod) {
+        final raw = await _runCatVodCall(meta, 'homeVod', const <dynamic>[]);
+        final decoded = _decodeJsonDeep(raw);
+        final items = _parseDynamicMatches(decoded, meta.effectiveHost);
+        return ProviderBrowsePage(items: items, page: 1, hasMore: false);
+      }
+      if (meta.hasCatVodCategory) {
+        var tid = categoryId.trim();
+        if (tid.isEmpty) {
+          final cats = await fetchCategories();
+          if (cats.length > 1) tid = cats[1].id;
+        }
+        if (tid.isEmpty) {
+          return ProviderBrowsePage(items: const <ProviderMediaMatch>[], page: page);
+        }
+        final raw = await _runCatVodCall(
+          meta,
+          'category',
+          <dynamic>[tid, '$page', false, const <String, dynamic>{}],
+        );
+        final decoded = _decodeJsonDeep(raw);
+        final items = _parseDynamicMatches(decoded, meta.effectiveHost);
+        final pageCount = decoded is Map && decoded['pagecount'] is num
+            ? (decoded['pagecount'] as num).toInt()
+            : (items.length >= 10 ? page + 1 : page);
+        return ProviderBrowsePage(items: items, page: page, hasMore: page < pageCount);
+      }
+    }
+
+    // 2. 标准 JS 规则导出 `list(catId, page)`
     if (meta.hasStandardList) {
       final code = '''
-${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.script))}
+${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.normalizedScript))}
 return await list(${jsonEncode(categoryId)}, $page);
 ''';
       final raw = await _evalJsWithBridge(bodyCode: code, baseHeaders: mergedHeaders);
@@ -113,10 +198,33 @@ return await list(${jsonEncode(categoryId)}, $page);
       return ProviderBrowsePage(items: items, page: page, hasMore: hasMore);
     }
 
-    // 2. DRPY2 规则：`url` 分类模板 + `一级` 解析
+    // 3. DRPY2 规则：首页 `推荐`（当 categoryId 为空且 page == 1）或 `url` + `一级`
     final rule = meta.drpyRule;
     if (rule != null) {
       final host = meta.effectiveHost;
+      final tuijianSpec = (rule['tuijian'] ?? '').toString().trim();
+      if (categoryId.trim().isEmpty && page == 1 && tuijianSpec.isNotEmpty && tuijianSpec != '*') {
+        final homeUrl = (rule['homeUrl'] ?? '/').toString().trim();
+        final targetUrl = DrpySelector.urljoin(host, homeUrl.isEmpty ? '/' : homeUrl);
+        try {
+          final html = await _httpRequest(targetUrl, headers: mergedHeaders);
+          final items = await _parseDrpyListSpec(
+            meta: meta,
+            spec: tuijianSpec,
+            html: html,
+            pageUrl: targetUrl,
+            host: host,
+            mergedHeaders: mergedHeaders,
+            isDouble: rule['double'] == true,
+          );
+          if (items.isNotEmpty) {
+            return ProviderBrowsePage(items: items, page: 1, hasMore: false);
+          }
+        } catch (_) {
+          // 推荐解析失败自动回退到分类列表
+        }
+      }
+
       final urlTpl = (rule['url'] ?? '').toString().trim();
       final yijiSpec = (rule['yiji'] ?? '').toString().trim();
       if (urlTpl.isEmpty || yijiSpec.isEmpty) {
@@ -131,7 +239,12 @@ return await list(${jsonEncode(categoryId)}, $page);
             .map((e) => e.trim())
             .where((e) => e.isNotEmpty)
             .toList();
-        if (classUrls.isNotEmpty) effectiveCatId = classUrls.first;
+        if (classUrls.isNotEmpty) {
+          effectiveCatId = classUrls.first;
+        } else {
+          final cats = await fetchCategories();
+          if (cats.length > 1) effectiveCatId = cats[1].id;
+        }
       }
 
       final pageUrl = DrpySelector.urljoin(
@@ -142,28 +255,15 @@ return await list(${jsonEncode(categoryId)}, $page);
       );
       final html = await _httpRequest(pageUrl, headers: mergedHeaders);
 
-      List<ProviderMediaMatch> items;
-      if (yijiSpec.startsWith('js:')) {
-        final jsBody = autoAwaitNetworkCalls(yijiSpec.substring(3));
-        final code = '''
-${meta.script}
-var HOST = ${jsonEncode(host)};
-var MY_URL = ${jsonEncode(pageUrl)};
-var input = MY_URL;
-var MY_CATE = ${jsonEncode(effectiveCatId)};
-var MY_PAGE = $page;
-var html = ${jsonEncode(html)};
-var d = [];
-$jsBody
-return typeof __lp_result !== 'undefined' ? __lp_result : d;
-''';
-        final raw = await _evalJsWithBridge(bodyCode: code, baseHeaders: mergedHeaders);
-        items = _parseDynamicMatches(_decodeJsonDynamic(raw), host);
-      } else if (yijiSpec.startsWith('json:')) {
-        items = _parseDrpyJsonSearch(html, yijiSpec.substring(5), host);
-      } else {
-        items = _parseDrpySelectorSearch(html, yijiSpec, host);
-      }
+      final items = await _parseDrpyListSpec(
+        meta: meta,
+        spec: yijiSpec,
+        html: html,
+        pageUrl: pageUrl,
+        host: host,
+        mergedHeaders: mergedHeaders,
+        extraVars: 'var MY_CATE = ${jsonEncode(effectiveCatId)};\nvar MY_PAGE = $page;',
+      );
 
       return ProviderBrowsePage(
         items: items,
@@ -181,6 +281,10 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
     if (trimmed.isEmpty) return const <ProviderMediaMatch>[];
 
     final meta = await _ensureLoaded();
+    if (meta.hasCatVodSearch) {
+      final raw = await _runCatVodCall(meta, 'search', <dynamic>[trimmed, false, '1']);
+      return _parseDynamicMatches(_decodeJsonDeep(raw), meta.effectiveHost);
+    }
     if (meta.hasStandardSearch) {
       return _runStandardSearch(meta, trimmed);
     }
@@ -192,16 +296,27 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
 
   @override
   Future<ProviderMediaMatch> getDetail(ProviderMediaMatch baseMatch) async {
-    if (baseMatch.routes.isNotEmpty) return baseMatch;
+    if (baseMatch.routes.isNotEmpty) {
+      return _maybeExpandQuarkRoutes(baseMatch);
+    }
 
     final meta = await _ensureLoaded();
-    if (meta.hasStandardDetail) {
-      return _runStandardDetail(meta, baseMatch);
+    ProviderMediaMatch resolved = baseMatch;
+    if (meta.hasCatVodDetail) {
+      final raw = await _runCatVodCall(meta, 'detail', <dynamic>[baseMatch.itemId]);
+      final decoded = _decodeJsonDeep(raw);
+      dynamic detailObj = decoded;
+      if (decoded is Map && decoded['list'] is List && (decoded['list'] as List).isNotEmpty) {
+        detailObj = (decoded['list'] as List).first;
+      }
+      resolved = _mergeDynamicDetail(baseMatch, detailObj, meta.effectiveHost);
+    } else if (meta.hasStandardDetail) {
+      resolved = await _runStandardDetail(meta, baseMatch);
+    } else if (meta.drpyRule != null) {
+      resolved = await _runDrpyDetail(meta, baseMatch);
     }
-    if (meta.drpyRule != null) {
-      return _runDrpyDetail(meta, baseMatch);
-    }
-    return baseMatch;
+
+    return _maybeExpandQuarkRoutes(resolved);
   }
 
   @override
@@ -209,6 +324,17 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
     EpisodeItem episode, {
     ProviderMediaMatch? match,
   }) async {
+    // 1. 若剧集已展开为夸克原生文件标识（quark://...），直接走夸克直连播放引擎
+    if (quarkSharePlayer != null &&
+        (episode.playUrl.startsWith('quark://') ||
+            episode.id.startsWith('quark://') ||
+            _looksLikeQuarkShareUrl(episode.playUrl))) {
+      final quarkStream = await quarkSharePlayer!(episode);
+      if (quarkStream != null && quarkStream.url.isNotEmpty) {
+        return quarkStream;
+      }
+    }
+
     final rawUrl = episode.playUrl.isNotEmpty ? episode.playUrl.trim() : episode.id.trim();
     if (rawUrl.isEmpty) {
       throw Exception('剧集「${episode.title}」缺少播放地址');
@@ -228,7 +354,19 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
     var mergedHeaders = <String, String>{...defaultHeaders};
     var forceParse = false;
 
-    if (meta.hasStandardPlay) {
+    if (meta.hasCatVodPlay) {
+      final raw = await _runCatVodCall(
+        meta,
+        'play',
+        <dynamic>[flag, rawUrl, const <String>[]],
+      );
+      final result = _parseJsPlayOutput(_decodeJsonDeep(raw));
+      if (result != null) {
+        if (result.url.isNotEmpty) candidateUrl = result.url;
+        mergedHeaders.addAll(result.headers);
+        forceParse = result.parse;
+      }
+    } else if (meta.hasStandardPlay) {
       final result = await _runStandardPlay(meta, flag, candidateUrl);
       if (result != null) {
         if (result.url.isNotEmpty) candidateUrl = result.url;
@@ -241,6 +379,23 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
         if (result.url.isNotEmpty) candidateUrl = result.url;
         mergedHeaders.addAll(result.headers);
         forceParse = result.parse;
+      }
+    }
+
+    // 2. 若 JS play/lazy 返回了夸克分享链接，自动交由夸克网盘直连引擎换取原画直链
+    if (quarkSharePlayer != null && _looksLikeQuarkShareUrl(candidateUrl)) {
+      final quarkStream = await quarkSharePlayer!(
+        EpisodeItem(
+          index: episode.index,
+          id: episode.id,
+          title: episode.title,
+          playUrl: _stripPushPrefix(candidateUrl),
+          season: episode.season,
+          quality: episode.quality,
+        ),
+      );
+      if (quarkStream != null && quarkStream.url.isNotEmpty) {
+        return quarkStream;
       }
     }
 
@@ -284,7 +439,96 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
     );
   }
 
-  /// 加载本地内联脚本或远程 `.js` 脚本并在 QuickJS-NG 中解析元信息
+  /// 检查详情页线路中是否包含夸克网盘分享链接；若有，自动递归展开为清晰分集线路
+  Future<ProviderMediaMatch> _maybeExpandQuarkRoutes(ProviderMediaMatch match) async {
+    final expander = quarkShareExpander;
+    if (expander == null || match.routes.isEmpty) return match;
+
+    final nextRoutes = <PlayRoute>[];
+    var expandedAny = false;
+
+    for (final route in match.routes) {
+      final shareUrls = <String>[];
+      final normalEps = <EpisodeItem>[];
+
+      for (final ep in route.episodes) {
+        final raw = ep.playUrl.isNotEmpty ? ep.playUrl : ep.id;
+        if (_looksLikeQuarkShareUrl(raw)) {
+          shareUrls.add(_stripPushPrefix(raw));
+        } else {
+          normalEps.add(ep);
+        }
+      }
+
+      if (normalEps.isNotEmpty) {
+        nextRoutes.add(PlayRoute(name: route.name, episodes: normalEps));
+      }
+
+      for (var i = 0; i < shareUrls.length; i++) {
+        try {
+          final quarkRoutes = await expander(shareUrls[i]);
+          if (quarkRoutes.isNotEmpty) {
+            expandedAny = true;
+            for (final qr in quarkRoutes) {
+              final suffix = shareUrls.length > 1 ? ' #${i + 1}' : '';
+              nextRoutes.add(
+                PlayRoute(
+                  name: '${qr.name}$suffix',
+                  episodes: qr.episodes,
+                ),
+              );
+            }
+          } else {
+            nextRoutes.add(
+              PlayRoute(
+                name: route.name,
+                episodes: <EpisodeItem>[
+                  EpisodeItem(
+                    index: 1,
+                    id: '${route.name}::1::${shareUrls[i]}',
+                    title: '夸克网盘分享',
+                    playUrl: shareUrls[i],
+                  ),
+                ],
+              ),
+            );
+          }
+        } catch (_) {
+          // Cookie 未配置或分享失效时保留原条目，由点击时友好提示
+          nextRoutes.add(
+            PlayRoute(
+              name: route.name,
+              episodes: <EpisodeItem>[
+                EpisodeItem(
+                  index: 1,
+                  id: '${route.name}::1::${shareUrls[i]}',
+                  title: '夸克分享（需先配置 Cookie）',
+                  playUrl: shareUrls[i],
+                ),
+              ],
+            ),
+          );
+        }
+      }
+    }
+
+    return expandedAny ? match.copyWith(routes: nextRoutes) : match;
+  }
+
+  static bool _looksLikeQuarkShareUrl(String url) {
+    final cleaned = _stripPushPrefix(url).toLowerCase();
+    return cleaned.contains('pan.quark.cn/s/');
+  }
+
+  static String _stripPushPrefix(String url) {
+    final trimmed = url.trim();
+    if (trimmed.startsWith('push://')) {
+      return trimmed.substring(7).trim();
+    }
+    return trimmed;
+  }
+
+  /// 加载本地内联脚本或远程 `.js` 脚本并在 QuickJS-NG 中解析元信息（含模板合并 / hostJs / 预处理 / CatVodOpen 识别）
   Future<_ParsedJsMeta> _ensureLoaded() async {
     if (_cachedMeta != null) return _cachedMeta!;
 
@@ -308,33 +552,64 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
       _cachedScript = script;
     }
 
+    final normalized = JsRuntimeShims.normalizeCatVodModuleScript(script);
+
     final inspectCode = '''
-$script
+$normalized
+var __cv = null;
+if (typeof __catvod_module === 'object' && __catvod_module !== null) {
+  __cv = __catvod_module;
+} else if (typeof __jsEvalReturn === 'function') {
+  try { __cv = __jsEvalReturn(); } catch (e) {}
+}
+
+var __mergedRule = null;
+if (typeof rule === 'object' && rule !== null) {
+  rule = __lpApplyDrpyMuban(rule);
+  __mergedRule = rule;
+}
+
 return {
+  isCatVod: __cv !== null,
+  hasCatVodInit: __cv !== null && typeof __cv.init === 'function',
+  hasCatVodHome: __cv !== null && typeof __cv.home === 'function',
+  hasCatVodHomeVod: __cv !== null && typeof __cv.homeVod === 'function',
+  hasCatVodCategory: __cv !== null && typeof __cv.category === 'function',
+  hasCatVodDetail: __cv !== null && typeof __cv.detail === 'function',
+  hasCatVodSearch: __cv !== null && typeof __cv.search === 'function',
+  hasCatVodPlay: __cv !== null && typeof __cv.play === 'function',
   hasStandardSearch: typeof search === 'function',
   hasStandardDetail: typeof detail === 'function',
   hasStandardPlay: typeof play === 'function',
   hasStandardCategories: typeof categories === 'function',
   hasStandardList: typeof list === 'function',
-  hasDrpyRule: typeof rule === 'object' && rule !== null,
-  hasDrpyLazy: typeof rule === 'object' && rule !== null && (
-    typeof rule.lazy === 'function' ||
-    (typeof rule.lazy === 'string' && rule.lazy.trim().length > 0)
+  hasDrpyRule: __mergedRule !== null,
+  hasDrpyLazy: __mergedRule !== null && (
+    typeof __mergedRule.lazy === 'function' ||
+    (typeof __mergedRule.lazy === 'string' && __mergedRule.lazy.trim().length > 0)
   ),
-  rule: typeof rule === 'object' && rule !== null ? {
-    title: rule.title || '',
-    host: rule.host || '',
-    url: rule.url || '',
-    class_name: rule.class_name || '',
-    class_url: rule.class_url || '',
-    searchUrl: rule.searchUrl || '',
-    headers: rule.headers || {},
-    play_parse: !!rule.play_parse,
-    yiji: rule['一级'] !== undefined ? rule['一级'] : '',
-    erji: rule['二级'] !== undefined ? rule['二级'] : '',
-    sousuo: rule['搜索'] !== undefined ? rule['搜索'] : '',
-    lazyIsString: typeof rule.lazy === 'string',
-    lazyText: typeof rule.lazy === 'string' ? rule.lazy : ''
+  rule: __mergedRule !== null ? {
+    title: __mergedRule.title || '',
+    host: __mergedRule.host || '',
+    hostJs: typeof __mergedRule.hostJs === 'string' ? __mergedRule.hostJs : '',
+    homeUrl: __mergedRule.homeUrl || '',
+    url: __mergedRule.url || '',
+    class_name: __mergedRule.class_name || '',
+    class_url: __mergedRule.class_url || '',
+    class_parse: __mergedRule.class_parse || '',
+    searchUrl: __mergedRule.searchUrl || '',
+    headers: __mergedRule.headers || {},
+    play_parse: !!__mergedRule.play_parse,
+    double: !!__mergedRule.double,
+    preprocess: typeof __mergedRule['预处理'] === 'string' ? __mergedRule['预处理'] : '',
+    tuijian: __mergedRule['推荐'] !== undefined ? __mergedRule['推荐'] : '',
+    yiji: __mergedRule['一级'] !== undefined ? __mergedRule['一级'] : '',
+    erji: __mergedRule['二级'] !== undefined ? __mergedRule['二级'] : '',
+    sousuo: __mergedRule['搜索'] !== undefined ? __mergedRule['搜索'] : '',
+    tab_rename: __mergedRule.tab_rename || {},
+    tab_remove: Array.isArray(__mergedRule.tab_remove) ? __mergedRule.tab_remove : [],
+    lazyIsString: typeof __mergedRule.lazy === 'string',
+    lazyText: typeof __mergedRule.lazy === 'string' ? __mergedRule.lazy : ''
   } : null
 };
 ''';
@@ -359,10 +634,76 @@ return {
       }
     }
 
-    final host = (ruleMap?['host'] ?? manifest.baseUrl).toString().trim();
+    var host = (ruleMap?['host'] ?? manifest.baseUrl).toString().trim();
+
+    // 1. 执行 DRPY2 `hostJs` 动态获取最新可用域名
+    final hostJs = (ruleMap?['hostJs'] ?? '').toString().trim();
+    if (hostJs.isNotEmpty) {
+      try {
+        final rawHostJs = hostJs.startsWith('js:') ? hostJs.substring(3) : hostJs;
+        final hostCode = '''
+var HOST = ${jsonEncode(host)};
+var MY_URL = HOST;
+var input = HOST;
+${autoAwaitNetworkCalls(rawHostJs)}
+return typeof HOST === 'string' && HOST.trim() ? HOST.trim() : input;
+''';
+        final resolvedHostRaw = await _evalJsWithBridge(
+          bodyCode: hostCode,
+          baseHeaders: <String, String>{...manifest.headers, ...ruleHeaders},
+        );
+        final resolvedHost = _decodeJsonDynamic(resolvedHostRaw)?.toString().trim() ?? '';
+        if (resolvedHost.startsWith('http://') || resolvedHost.startsWith('https://')) {
+          host = resolvedHost;
+        }
+      } catch (_) {
+        // hostJs 失败时回退静态 host
+      }
+    }
+
+    // 2. 执行 DRPY2 `预处理`（如过盾/动态注入 Header/Cookie）
+    final preprocess = (ruleMap?['preprocess'] ?? '').toString().trim();
+    if (preprocess.isNotEmpty) {
+      try {
+        final rawPre = preprocess.startsWith('js:') ? preprocess.substring(3) : preprocess;
+        final preCode = '''
+var HOST = ${jsonEncode(host)};
+rule_fetch_params.headers = Object.assign({}, rule_fetch_params.headers, ${jsonEncode(ruleHeaders)});
+${autoAwaitNetworkCalls(rawPre)}
+return { host: HOST, headers: rule_fetch_params.headers || {} };
+''';
+        final preRaw = await _evalJsWithBridge(
+          bodyCode: preCode,
+          baseHeaders: <String, String>{...manifest.headers, ...ruleHeaders},
+        );
+        final preObj = _decodeJsonDynamic(preRaw);
+        if (preObj is Map) {
+          final preHost = (preObj['host'] ?? '').toString().trim();
+          if (preHost.startsWith('http://') || preHost.startsWith('https://')) {
+            host = preHost;
+          }
+          if (preObj['headers'] is Map) {
+            for (final e in (preObj['headers'] as Map).entries) {
+              ruleHeaders[e.key.toString()] = e.value.toString();
+            }
+          }
+        }
+      } catch (_) {
+        // 预处理失败不影响后续主流程
+      }
+    }
 
     _cachedMeta = _ParsedJsMeta(
       script: script,
+      normalizedScript: normalized,
+      isCatVodModule: decoded['isCatVod'] == true,
+      hasCatVodInit: decoded['hasCatVodInit'] == true,
+      hasCatVodHome: decoded['hasCatVodHome'] == true,
+      hasCatVodHomeVod: decoded['hasCatVodHomeVod'] == true,
+      hasCatVodCategory: decoded['hasCatVodCategory'] == true,
+      hasCatVodDetail: decoded['hasCatVodDetail'] == true,
+      hasCatVodSearch: decoded['hasCatVodSearch'] == true,
+      hasCatVodPlay: decoded['hasCatVodPlay'] == true,
       hasStandardSearch: decoded['hasStandardSearch'] == true,
       hasStandardDetail: decoded['hasStandardDetail'] == true,
       hasStandardPlay: decoded['hasStandardPlay'] == true,
@@ -376,6 +717,33 @@ return {
     return _cachedMeta!;
   }
 
+  // ===================== 模式零：CatVodOpen 猫影视 JS 规范 =====================
+
+  Future<String> _runCatVodCall(
+    _ParsedJsMeta meta,
+    String methodName,
+    List<dynamic> args,
+  ) async {
+    final initSnippet = meta.hasCatVodInit
+        ? 'await __cv.init(${jsonEncode(_extParam)});'
+        : '';
+    final code = '''
+${meta.normalizedScript}
+var __cv = (typeof __catvod_module === 'object' && __catvod_module !== null)
+  ? __catvod_module
+  : (typeof __jsEvalReturn === 'function' ? __jsEvalReturn() : null);
+if (!__cv || typeof __cv[${jsonEncode(methodName)}] !== 'function') {
+  return null;
+}
+$initSnippet
+return await __cv[${jsonEncode(methodName)}].apply(__cv, ${jsonEncode(args)});
+''';
+    return _evalJsWithBridge(
+      bodyCode: code,
+      baseHeaders: <String, String>{...manifest.headers, ...meta.ruleHeaders},
+    );
+  }
+
   // ===================== 模式一：标准 JS 规则 =====================
 
   Future<List<ProviderMediaMatch>> _runStandardSearch(
@@ -383,7 +751,7 @@ return {
     String keyword,
   ) async {
     final code = '''
-${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.script))}
+${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.normalizedScript))}
 const __kw = ${jsonEncode(keyword)};
 const __out = await search(__kw);
 return __out;
@@ -400,7 +768,7 @@ return __out;
     ProviderMediaMatch baseMatch,
   ) async {
     final code = '''
-${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.script))}
+${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.normalizedScript))}
 const __id = ${jsonEncode(baseMatch.itemId)};
 const __out = await detail(__id);
 return __out;
@@ -418,7 +786,7 @@ return __out;
     String playId,
   ) async {
     final code = '''
-${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.script))}
+${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.normalizedScript))}
 const __out = await play(${jsonEncode(flag)}, ${jsonEncode(playId)});
 return __out;
 ''';
@@ -429,7 +797,7 @@ return __out;
     return _parseJsPlayOutput(_decodeJsonDynamic(raw));
   }
 
-  // ===================== 模式二：DRPY2 规则 =====================
+  // ===================== 模式二：完整版 DRPY2 规则 =====================
 
   Future<List<ProviderMediaMatch>> _runDrpySearch(
     _ParsedJsMeta meta,
@@ -459,15 +827,36 @@ return __out;
     final specStr = searchSpec.toString().trim();
     if (specStr.isEmpty) return const <ProviderMediaMatch>[];
 
-    // 1. JS 代码块模式（`js:...`）
-    if (specStr.startsWith('js:')) {
-      final jsBody = autoAwaitNetworkCalls(specStr.substring(3));
+    return _parseDrpyListSpec(
+      meta: meta,
+      spec: specStr,
+      html: html,
+      pageUrl: reqSpec.url,
+      host: host,
+      mergedHeaders: mergedHeaders,
+      extraVars: 'var KEY = ${jsonEncode(keyword)};',
+    );
+  }
+
+  Future<List<ProviderMediaMatch>> _parseDrpyListSpec({
+    required _ParsedJsMeta meta,
+    required String spec,
+    required String html,
+    required String pageUrl,
+    required String host,
+    required Map<String, String> mergedHeaders,
+    String extraVars = '',
+    bool isDouble = false,
+  }) async {
+    if (spec.startsWith('js:')) {
+      final jsBody = autoAwaitNetworkCalls(spec.substring(3));
       final code = '''
-${meta.script}
+${meta.normalizedScript}
+if (typeof rule === 'object' && rule !== null) rule = __lpApplyDrpyMuban(rule);
 var HOST = ${jsonEncode(host)};
-var MY_URL = ${jsonEncode(reqSpec.url)};
+var MY_URL = ${jsonEncode(pageUrl)};
 var input = MY_URL;
-var KEY = ${jsonEncode(keyword)};
+$extraVars
 var html = ${jsonEncode(html)};
 var d = [];
 $jsBody
@@ -477,13 +866,11 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
       return _parseDynamicMatches(_decodeJsonDynamic(raw), host);
     }
 
-    // 2. DRPY json: 快捷模式（例如 `json:list;vod_name;vod_pic;vod_remarks;vod_id`）
-    if (specStr.startsWith('json:')) {
-      return _parseDrpyJsonSearch(html, specStr.substring(5), host);
+    if (spec.startsWith('json:')) {
+      return _parseDrpyJsonSearch(html, spec.substring(5), host);
     }
 
-    // 3. 标准 DRPY 分号选择器模式（`listSel;titleSel;imgSel;descSel;linkSel`）
-    return _parseDrpySelectorSearch(html, specStr, host);
+    return _parseDrpySelectorSearch(html, spec, host, isDouble: isDouble);
   }
 
   Future<ProviderMediaMatch> _runDrpyDetail(
@@ -520,7 +907,8 @@ return typeof __lp_result !== 'undefined' ? __lp_result : d;
     if (erji is String && erji.trim().startsWith('js:')) {
       final jsBody = autoAwaitNetworkCalls(erji.trim().substring(3));
       final code = '''
-${meta.script}
+${meta.normalizedScript}
+if (typeof rule === 'object' && rule !== null) rule = __lpApplyDrpyMuban(rule);
 var HOST = ${jsonEncode(host)};
 var MY_URL = ${jsonEncode(detailUrl)};
 var input = MY_URL;
@@ -530,7 +918,8 @@ $jsBody
 return typeof __lp_result !== 'undefined' ? __lp_result : VOD;
 ''';
       final raw = await _evalJsWithBridge(bodyCode: code, baseHeaders: mergedHeaders);
-      return _mergeDynamicDetail(baseMatch, _decodeJsonDynamic(raw), host);
+      final merged = _mergeDynamicDetail(baseMatch, _decodeJsonDynamic(raw), host);
+      return _applyTabTransforms(merged, rule);
     }
 
     // 2. 二级 DRPY 对象（{ title, img, desc, content, tabs, lists, tab_text, list_text, list_url }）
@@ -578,11 +967,40 @@ return typeof __lp_result !== 'undefined' ? __lp_result : VOD;
       }
 
       if (routes.isNotEmpty) {
-        return baseMatch.copyWith(routes: routes);
+        return _applyTabTransforms(baseMatch.copyWith(routes: routes), rule);
       }
     }
 
     return baseMatch;
+  }
+
+  /// 应用 DRPY2 的 `tab_remove` 过滤与 `tab_rename` 重命名
+  ProviderMediaMatch _applyTabTransforms(
+    ProviderMediaMatch match,
+    Map<String, dynamic> rule,
+  ) {
+    final removeList = (rule['tab_remove'] as List<dynamic>? ?? const <dynamic>[])
+        .map((e) => e.toString().trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final renameMap = rule['tab_rename'] is Map
+        ? (rule['tab_rename'] as Map).map((k, v) => MapEntry(k.toString(), v.toString()))
+        : const <String, String>{};
+
+    if (removeList.isEmpty && renameMap.isEmpty) return match;
+
+    final nextRoutes = <PlayRoute>[];
+    for (final r in match.routes) {
+      if (removeList.any((drop) => r.name.contains(drop))) continue;
+      var nextName = r.name;
+      renameMap.forEach((from, to) {
+        if (from.isNotEmpty && nextName.contains(from)) {
+          nextName = nextName.replaceAll(from, to);
+        }
+      });
+      nextRoutes.add(PlayRoute(name: nextName, episodes: r.episodes));
+    }
+    return match.copyWith(routes: nextRoutes);
   }
 
   Future<_JsPlayOutput?> _runDrpyLazy(
@@ -600,7 +1018,8 @@ return typeof __lp_result !== 'undefined' ? __lp_result : VOD;
     if (lazyIsString) {
       final rawJs = lazyText.startsWith('js:') ? lazyText.substring(3) : lazyText;
       code = '''
-${meta.script}
+${meta.normalizedScript}
+if (typeof rule === 'object' && rule !== null) rule = __lpApplyDrpyMuban(rule);
 var HOST = ${jsonEncode(host)};
 var MY_URL = ${jsonEncode(playUrl)};
 var input = MY_URL;
@@ -610,7 +1029,8 @@ return typeof __lp_result !== 'undefined' ? __lp_result : input;
 ''';
     } else {
       code = '''
-${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.script))}
+${ensureAsyncEntryFunctions(autoAwaitNetworkCalls(meta.normalizedScript))}
+if (typeof rule === 'object' && rule !== null) rule = __lpApplyDrpyMuban(rule);
 var HOST = ${jsonEncode(host)};
 var input = ${jsonEncode(playUrl)};
 var flag = ${jsonEncode(flag)};
@@ -625,21 +1045,76 @@ return typeof __out !== 'undefined' ? __out : input;
 
   // ===================== DRPY 非 JS 声明式解析 =====================
 
+  /// 解析 DRPY `class_parse`（格式：`列表选择器;名称选择器;链接选择器;可选提取正则`）
+  List<ProviderCategory> _parseDrpyClassParse(
+    String html,
+    String classParse,
+    String host,
+  ) {
+    final parts = classParse.split(';').map((s) => s.trim()).toList();
+    if (parts.length < 3) return const <ProviderCategory>[];
+
+    final listSel = parts[0];
+    final nameSel = parts[1].isNotEmpty ? parts[1] : 'a&&Text';
+    final urlSel = parts[2].isNotEmpty ? parts[2] : 'a&&href';
+    final regexStr = parts.length > 3 ? parts[3] : '';
+    RegExp? idRegex;
+    if (regexStr.isNotEmpty) {
+      try {
+        idRegex = RegExp(regexStr);
+      } catch (_) {}
+    }
+
+    final nodes = DrpySelector.pdfa(html, listSel);
+    final result = <ProviderCategory>[];
+    final seen = <String>{};
+    for (final nodeHtml in nodes) {
+      final cname = DrpySelector.pdfh(nodeHtml, nameSel).trim();
+      var cid = DrpySelector.pdfh(nodeHtml, urlSel).trim();
+      if (cname.isEmpty || cid.isEmpty) continue;
+      if (idRegex != null) {
+        final m = idRegex.firstMatch(cid);
+        if (m == null) continue;
+        cid = (m.groupCount >= 1 ? m.group(1) : m.group(0))?.trim() ?? '';
+      }
+      if (cid.isEmpty || !seen.add(cid)) continue;
+      result.add(ProviderCategory(id: cid, name: cname));
+    }
+    return result;
+  }
+
   List<ProviderMediaMatch> _parseDrpySelectorSearch(
     String html,
     String spec,
-    String host,
-  ) {
+    String host, {
+    bool isDouble = false,
+  }) {
     final parts = spec.split(';').map((s) => s.trim()).toList();
     if (parts.isEmpty || parts[0].isEmpty) return const <ProviderMediaMatch>[];
 
-    final listSel = parts[0];
-    final titleSel = parts.length > 1 && parts[1].isNotEmpty ? parts[1] : 'a&&title||a&&Text';
-    final imgSel = parts.length > 2 ? parts[2] : '';
-    final descSel = parts.length > 3 ? parts[3] : '';
-    final linkSel = parts.length > 4 && parts[4].isNotEmpty ? parts[4] : 'a&&href';
+    // 兼容 DRPY `double: true` 的 6 段推荐语法：`外层组;内层项;标题;图;备注;链接`
+    List<String> items;
+    int offset = 0;
+    if (isDouble && parts.length >= 6) {
+      final groups = DrpySelector.pdfa(html, parts[0]);
+      items = <String>[];
+      for (final g in groups) {
+        items.addAll(DrpySelector.pdfa(g, parts[1]));
+      }
+      offset = 1;
+    } else {
+      items = DrpySelector.pdfa(html, parts[0]);
+    }
 
-    final items = DrpySelector.pdfa(html, listSel);
+    final titleSel = parts.length > 1 + offset && parts[1 + offset].isNotEmpty
+        ? parts[1 + offset]
+        : 'a&&title||a&&Text';
+    final imgSel = parts.length > 2 + offset ? parts[2 + offset] : '';
+    final descSel = parts.length > 3 + offset ? parts[3 + offset] : '';
+    final linkSel = parts.length > 4 + offset && parts[4 + offset].isNotEmpty
+        ? parts[4 + offset]
+        : 'a&&href';
+
     final matches = <ProviderMediaMatch>[];
     final seen = <String>{};
 
@@ -712,21 +1187,21 @@ return typeof __out !== 'undefined' ? __out : input;
     return matches;
   }
 
-  // ===================== QuickJS-NG 隔离沙箱与桥接 =====================
+  // ===================== QuickJS-NG 隔离沙箱与完整桥接 =====================
 
   Future<String> _evalJsWithBridge({
     required String bodyCode,
     required Map<String, String> baseHeaders,
   }) async {
     final runtime = QuickJsRuntime2(
-      stackSize: 1024 * 1024,
-      memoryLimit: 64 * 1024 * 1024,
+      stackSize: 2 * 1024 * 1024,
+      memoryLimit: 96 * 1024 * 1024,
     );
     final completer = Completer<String>();
     Timer? pumpTimer;
 
     try {
-      runtime.onMessage('__lp_http', (dynamic args) async {
+      Future<Map<String, dynamic>> runHttpBridge(dynamic args) async {
         final map = args is Map ? Map<String, dynamic>.from(args) : const <String, dynamic>{};
         final url = (map['url'] ?? '').toString().trim();
         final opts = map['opts'] is Map
@@ -740,13 +1215,48 @@ return typeof __out !== 'undefined' ? __out : input;
           }
         }
         final body = opts['body'] ?? opts['data'];
+        final withHeaders = opts['withHeaders'] == true;
+        final res = await _httpRequestFull(
+          url,
+          method: method,
+          body: body,
+          headers: customHeaders,
+        );
+        return <String, dynamic>{
+          ...res,
+          'withHeaders': withHeaders,
+        };
+      }
+
+      runtime.onMessage('__lp_http', (dynamic args) async {
         try {
-          return await _httpRequest(
-            url,
-            method: method,
-            body: body,
-            headers: customHeaders,
-          );
+          final full = await runHttpBridge(args);
+          if (full['withHeaders'] == true) {
+            return jsonEncode(<String, dynamic>{
+              'body': full['body'],
+              'headers': full['headers'],
+              'cookie': full['cookie'],
+            });
+          }
+          return full['body']?.toString() ?? '';
+        } finally {
+          Future.microtask(() {
+            if (!completer.isCompleted) {
+              runtime.executePendingJob();
+            }
+          });
+        }
+      });
+
+      runtime.onMessage('__lp_http_full', (dynamic args) async {
+        try {
+          final full = await runHttpBridge(args);
+          return jsonEncode(<String, dynamic>{
+            'code': full['code'],
+            'body': full['body'],
+            'headers': full['headers'],
+            'cookie': full['cookie'],
+          });
         } finally {
           Future.microtask(() {
             if (!completer.isCompleted) {
@@ -811,6 +1321,91 @@ return typeof __out !== 'undefined' ? __out : input;
         return md5.convert(utf8.encode((m['s'] ?? '').toString())).toString();
       });
 
+      runtime.onMessage('__lp_hash', (dynamic args) {
+        final m = args is Map ? args : const <String, dynamic>{};
+        final alg = (m['alg'] ?? '').toString().toLowerCase();
+        final s = (m['s'] ?? '').toString();
+        switch (alg) {
+          case 'sha1':
+            return sha1.convert(utf8.encode(s)).toString();
+          case 'sha256':
+            return sha256.convert(utf8.encode(s)).toString();
+          case 'hmac_sha256':
+            final key = (m['key'] ?? '').toString();
+            return Hmac(sha256, utf8.encode(key)).convert(utf8.encode(s)).toString();
+          default:
+            return md5.convert(utf8.encode(s)).toString();
+        }
+      });
+
+      runtime.onMessage('__lp_enc', (dynamic args) {
+        final m = args is Map ? args : const <String, dynamic>{};
+        final op = (m['op'] ?? '').toString();
+        final s = (m['s'] ?? '').toString();
+        try {
+          if (op == 'b64_to_hex') {
+            return AesCipher.bytesToHex(Uint8List.fromList(base64Decode(s)));
+          }
+          if (op == 'hex_to_b64') {
+            return base64Encode(AesCipher.hexToBytes(s));
+          }
+        } catch (_) {}
+        return '';
+      });
+
+      runtime.onMessage('__lp_aes', (dynamic args) {
+        final m = args is Map ? args : const <String, dynamic>{};
+        final op = (m['op'] ?? '').toString();
+        final data = (m['data'] ?? '').toString();
+        final key = (m['key'] ?? '').toString();
+        final iv = (m['iv'] ?? '').toString();
+        final mode = (m['mode'] ?? 'CBC').toString();
+        final padding = (m['padding'] ?? 'Pkcs7').toString();
+        try {
+          if (op == 'encrypt') {
+            return AesCipher.encryptBase64(
+              dataBase64: data,
+              keyBase64: key,
+              ivBase64: iv.isEmpty ? null : iv,
+              mode: mode,
+              padding: padding,
+            );
+          }
+          return AesCipher.decryptBase64(
+            dataBase64: data,
+            keyBase64: key,
+            ivBase64: iv.isEmpty ? null : iv,
+            mode: mode,
+            padding: padding,
+          );
+        } catch (_) {
+          return '';
+        }
+      });
+
+      runtime.onMessage('__lp_dom_query', (dynamic args) {
+        final m = args is Map ? args : const <String, dynamic>{};
+        return JsRuntimeShims.queryDomNodes(
+          (m['html'] ?? '').toString(),
+          (m['selector'] ?? '').toString(),
+        );
+      });
+
+      runtime.onMessage('__lp_kv', (dynamic args) {
+        final m = args is Map ? args : const <String, dynamic>{};
+        final op = (m['op'] ?? '').toString();
+        final k = (m['k'] ?? '').toString();
+        if (op == 'set') {
+          _kvStore[k] = (m['v'] ?? '').toString();
+          return 'ok';
+        }
+        if (op == 'del') {
+          _kvStore.remove(k);
+          return 'ok';
+        }
+        return _kvStore[k] ?? '';
+      });
+
       runtime.onMessage('__lp_done', (dynamic args) {
         if (!completer.isCompleted) {
           final v = args is Map ? args['v'] : args;
@@ -825,7 +1420,7 @@ return typeof __out !== 'undefined' ? __out : input;
         }
       });
 
-      final prelude = runtime.evaluate(_jsHostPrelude);
+      final prelude = runtime.evaluate(JsRuntimeShims.buildHostPrelude());
       if (prelude.isError) {
         throw Exception('初始化 JS 桥接环境失败: ${prelude.stringResult}');
       }
@@ -868,7 +1463,29 @@ $bodyCode
     dynamic body,
     Map<String, String> headers = const <String, String>{},
   }) async {
-    if (url.trim().isEmpty) return '';
+    final full = await _httpRequestFull(
+      url,
+      method: method,
+      body: body,
+      headers: headers,
+    );
+    return full['body']?.toString() ?? '';
+  }
+
+  Future<Map<String, dynamic>> _httpRequestFull(
+    String url, {
+    String method = 'GET',
+    dynamic body,
+    Map<String, String> headers = const <String, String>{},
+  }) async {
+    if (url.trim().isEmpty) {
+      return const <String, dynamic>{
+        'code': 0,
+        'body': '',
+        'headers': <String, String>{},
+        'cookie': '',
+      };
+    }
     final res = await dio.request<String>(
       url,
       data: body,
@@ -876,9 +1493,26 @@ $bodyCode
         method: method,
         headers: headers,
         responseType: ResponseType.plain,
+        validateStatus: (code) => code != null && code < 500,
       ),
     );
-    return res.data ?? '';
+    final respHeaders = <String, String>{};
+    final setCookies = <String>[];
+    res.headers.forEach((name, values) {
+      if (name.toLowerCase() == 'set-cookie') {
+        for (final v in values) {
+          final pair = v.split(';').first.trim();
+          if (pair.isNotEmpty) setCookies.add(pair);
+        }
+      }
+      respHeaders[name] = values.join('; ');
+    });
+    return <String, dynamic>{
+      'code': res.statusCode ?? 200,
+      'body': res.data ?? '',
+      'headers': respHeaders,
+      'cookie': setCookies.join('; '),
+    };
   }
 
   // ===================== 公共结果归一化 =====================
@@ -908,7 +1542,7 @@ $bodyCode
           .trim();
       final year = (item['year'] ?? item['vod_year'] ?? '').toString().trim();
 
-      var routes = _parseRoutesFromDynamic(item);
+      final routes = _parseRoutesFromDynamic(item);
       matches.add(
         ProviderMediaMatch(
           providerId: manifest.id,
@@ -978,7 +1612,7 @@ $bodyCode
       if (routes.isNotEmpty) return routes;
     }
 
-    // 2. 标准 TVBox / DRPY 格式：`vod_play_from` + `vod_play_url`
+    // 2. 标准 TVBox / DRPY / CatVod 格式：`vod_play_from` + `vod_play_url`
     final playFrom = (map['vod_play_from'] ?? '').toString();
     final playUrl = (map['vod_play_url'] ?? '').toString();
     if (playUrl.trim().isNotEmpty) {
@@ -1053,13 +1687,27 @@ $bodyCode
     }
   }
 
+  /// CatVodOpen 函数经常返回 `JSON.stringify({...})`（双重序列化字符串），自动展开两层
+  static dynamic _decodeJsonDeep(String raw) {
+    final first = _decodeJsonDynamic(raw);
+    if (first is String) {
+      final trimmed = first.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          return jsonDecode(trimmed);
+        } catch (_) {}
+      }
+    }
+    return first;
+  }
+
   static String _extractFlag(String episodeId) {
     final idx = episodeId.indexOf('::');
     if (idx <= 0) return '';
     return episodeId.substring(0, idx).trim();
   }
 
-  /// 自动为非 async 的入口函数 `search` / `detail` / `play` / `categories` / `list` / `lazy` 补齐 `async`，兼容同步风格写法
+  /// 自动为非 async 的入口函数 `search` / `detail` / `play` / `categories` / `list` / `lazy` / `$js.toString(...)` 补齐 `async`，兼容同步风格写法
   static String ensureAsyncEntryFunctions(String code) {
     var result = code.replaceAllMapped(
       RegExp(r'(?<!async\s)\bfunction\s+(search|detail|play|categories|list)\s*\('),
@@ -1069,13 +1717,17 @@ $bodyCode
       RegExp(r'\blazy\s*:\s*(?!async\b)function\s*\('),
       (_) => 'lazy: async function(',
     );
+    result = result.replaceAllMapped(
+      RegExp(r'\$js\.toString\(\s*(?!async\b)(\([^)]*\)\s*=>|function\s*\()'),
+      (m) => r'$js.toString(async ' + m.group(1)!,
+    );
     return result;
   }
 
-  /// 将 DRPY 同步风格的网络调用（`request(...)` / `fetch(...)` / `post(...)` / `getHtml(...)`）
+  /// 将 DRPY 同步风格的网络调用（`request(...)` / `fetch(...)` / `post(...)` / `getHtml(...)` / `getCode(...)` / `fetchCookie(...)`）
   /// 安全改写为异步 `await`，避开字符串字面量、注释、属性访问与已有 `await` / `function` 声明
   static String autoAwaitNetworkCalls(String code) {
-    const targets = <String>{'request', 'fetch', 'post', 'getHtml'};
+    const targets = <String>{'request', 'fetch', 'post', 'getHtml', 'getCode', 'fetchCookie'};
     final out = StringBuffer();
     final len = code.length;
     var i = 0;
@@ -1087,7 +1739,6 @@ $bodyCode
     while (i < len) {
       final ch = code.codeUnitAt(i);
 
-      // 跳过单行注释
       if (ch == 47 && i + 1 < len && code.codeUnitAt(i + 1) == 47) {
         final nl = code.indexOf('\n', i + 2);
         final end = nl == -1 ? len : nl + 1;
@@ -1095,7 +1746,6 @@ $bodyCode
         i = end;
         continue;
       }
-      // 跳过多行注释
       if (ch == 47 && i + 1 < len && code.codeUnitAt(i + 1) == 42) {
         final close = code.indexOf('*/', i + 2);
         final end = close == -1 ? len : close + 2;
@@ -1103,7 +1753,6 @@ $bodyCode
         i = end;
         continue;
       }
-      // 跳过字符串与模板字面量
       if (ch == 39 || ch == 34 || ch == 96) {
         final quote = ch;
         out.writeCharCode(ch);
@@ -1131,7 +1780,6 @@ $bodyCode
         final word = code.substring(start, i);
 
         if (targets.contains(word)) {
-          // 查看后方是否紧跟 `(`
           var lookAhead = i;
           while (lookAhead < len &&
               (code.codeUnitAt(lookAhead) == 32 || code.codeUnitAt(lookAhead) == 9)) {
@@ -1140,7 +1788,6 @@ $bodyCode
           final followedByParen = lookAhead < len && code.codeUnitAt(lookAhead) == 40;
 
           if (followedByParen) {
-            // 查看前方非空白字符是否为 `.`、`await`、`function`
             final prevTrimmed = code.substring(0, start).trimRight();
             final isMember = prevTrimmed.endsWith('.');
             final isAlreadyAwaited = RegExp(r'(?:^|[^\w$])await$').hasMatch(prevTrimmed);
@@ -1162,50 +1809,20 @@ $bodyCode
 
     return out.toString();
   }
-
-  static const String _jsHostPrelude = '''
-function __hostHttp(url, opts) {
-  return sendMessage('__lp_http', JSON.stringify({ url: String(url || ''), opts: opts || {} }));
-}
-function request(url, opts) { return __hostHttp(url, opts); }
-function fetch(url, opts) { return __hostHttp(url, opts); }
-function getHtml(url, opts) { return __hostHttp(url, opts); }
-function post(url, opts) { return __hostHttp(url, Object.assign({ method: 'POST' }, opts || {})); }
-function pdfa(html, rule) {
-  return sendMessage('__lp_pdfa', JSON.stringify({ html: String(html || ''), rule: String(rule || '') }));
-}
-function pdfh(html, rule) {
-  return sendMessage('__lp_pdfh', JSON.stringify({ html: String(html || ''), rule: String(rule || '') }));
-}
-function pd(html, rule, baseUrl) {
-  var fallbackBase = typeof HOST !== 'undefined' ? HOST : '';
-  return sendMessage('__lp_pd', JSON.stringify({
-    html: String(html || ''),
-    rule: String(rule || ''),
-    baseUrl: String(baseUrl || fallbackBase || '')
-  }));
-}
-function urljoin(base, rel) {
-  return sendMessage('__lp_urljoin', JSON.stringify({ base: String(base || ''), rel: String(rel || '') }));
-}
-function base64Encode(s) {
-  return sendMessage('__lp_b64enc', JSON.stringify({ s: String(s || '') }));
-}
-function base64Decode(s) {
-  return sendMessage('__lp_b64dec', JSON.stringify({ s: String(s || '') }));
-}
-function md5(s) {
-  return sendMessage('__lp_md5', JSON.stringify({ s: String(s || '') }));
-}
-var __lp_result = undefined;
-function setResult(v) { __lp_result = v; return v; }
-function setResult2(v) { __lp_result = v; return v; }
-''';
 }
 
 class _ParsedJsMeta {
   const _ParsedJsMeta({
     required this.script,
+    required this.normalizedScript,
+    required this.isCatVodModule,
+    required this.hasCatVodInit,
+    required this.hasCatVodHome,
+    required this.hasCatVodHomeVod,
+    required this.hasCatVodCategory,
+    required this.hasCatVodDetail,
+    required this.hasCatVodSearch,
+    required this.hasCatVodPlay,
     required this.hasStandardSearch,
     required this.hasStandardDetail,
     required this.hasStandardPlay,
@@ -1218,6 +1835,15 @@ class _ParsedJsMeta {
   });
 
   final String script;
+  final String normalizedScript;
+  final bool isCatVodModule;
+  final bool hasCatVodInit;
+  final bool hasCatVodHome;
+  final bool hasCatVodHomeVod;
+  final bool hasCatVodCategory;
+  final bool hasCatVodDetail;
+  final bool hasCatVodSearch;
+  final bool hasCatVodPlay;
   final bool hasStandardSearch;
   final bool hasStandardDetail;
   final bool hasStandardPlay;

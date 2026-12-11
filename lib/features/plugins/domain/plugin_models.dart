@@ -9,7 +9,8 @@ enum PluginEngineType {
   cmsJson('cms_json', 'CMS JSON/XML'),
   xpath('xpath', 'XPath 网页'),
   tvboxT4('tvbox_t4', 'TVBox T4 远程 API'),
-  jsRule('js_rule', 'JS 规则 (DRPY/标准)'),
+  jsRule('js_rule', 'JS 规则 (DRPY/CatVod)'),
+  quarkPanSearch('quark_pan_search', '夸克网盘影视源'),
   alistWebdav('alist_webdav', 'AList / WebDAV'),
   staticCatalog('static_catalog', '内置直连源');
 

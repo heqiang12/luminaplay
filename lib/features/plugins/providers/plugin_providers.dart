@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/models/media_models.dart';
 import '../../../core/providers/storage_providers.dart';
+import '../../../core/storage/app_settings.dart';
 import '../../catalog/providers/catalog_providers.dart';
 import '../data/github_repo_importer.dart';
 import '../data/plugin_health_checker.dart';
@@ -11,11 +12,34 @@ import '../domain/media_provider.dart';
 import '../domain/plugin_models.dart';
 import '../engines/cms_json_engine.dart';
 import '../engines/js_rule_engine.dart';
+import '../engines/quark_cloud_client.dart';
+import '../engines/quark_drive_provider.dart';
+import '../engines/quark_pan_search_engine.dart';
 import '../engines/static_catalog_engine.dart';
 import '../engines/tvbox_t4_engine.dart';
 import '../engines/webdav_alist_provider.dart';
 import '../engines/webview_media_sniffer.dart';
 import '../engines/xpath_engine.dart';
+
+/// 全局原生夸克网盘直连客户端 Provider（自动读取设置中心 Cookie 与临时目录策略）
+final quarkCloudClientProvider = Provider<QuarkCloudClient>((ref) {
+  final dio = ref.watch(dioProvider);
+  final settings = ref.watch(appSettingsProvider).asData?.value ?? const AppSettings();
+  final settingsNotifier = ref.read(appSettingsProvider.notifier);
+  return QuarkCloudClient(
+    dio: dio,
+    cookie: settings.quarkCookie,
+    tempFolderName: settings.quarkTempFolder,
+    maxTempFiles: settings.quarkMaxTempFiles,
+    preferOriginalStream: settings.quarkPreferOriginal,
+    onCookieUpdated: (updated) {
+      final current = ref.read(appSettingsProvider).asData?.value;
+      if (current != null && updated.trim().isNotEmpty && updated != current.quarkCookie) {
+        settingsNotifier.updateSettings(current.copyWith(quarkCookie: updated));
+      }
+    },
+  );
+});
 
 /// 全局 GitHub 规则仓库一键导入引擎 Provider（支持测试注入）
 final githubRepoImporterProvider = Provider<GitHubRepoRuleImporter>(
@@ -145,14 +169,56 @@ final pluginUpdateManagerProvider = FutureProvider<PluginUpdateManager>((ref) as
 final activeMediaProvidersProvider = Provider<List<MediaProvider>>((ref) {
   final dio = ref.watch(dioProvider);
   final sniffer = ref.watch(mediaStreamSnifferProvider);
+  final quarkClient = ref.watch(quarkCloudClientProvider);
   final plugins = ref.watch(installedPluginsProvider).asData?.value ?? const <PluginManifest>[];
   final mounts = ref.watch(cloudMountsProvider).asData?.value ?? const <CloudMountConfig>[];
 
   final providers = <MediaProvider>[];
+  var hasQuarkPersonalDrive = false;
 
-  // 1. 已启用的网盘/AList/WebDAV 挂载源置顶
+  // 1. 已启用的网盘/AList/WebDAV/原生夸克挂载源置顶
   for (final mount in mounts.where((m) => m.enabled)) {
-    providers.add(WebDavAlistProvider(mount: mount, dio: dio));
+    if (mount.protocol == CloudMountProtocol.quarkNative) {
+      final effectiveClient = mount.secretToken.trim().isNotEmpty
+          ? QuarkCloudClient(
+              dio: dio,
+              cookie: mount.secretToken.trim(),
+              tempFolderName: quarkClient.tempFolderName,
+              maxTempFiles: quarkClient.maxTempFiles,
+              preferOriginalStream: quarkClient.preferOriginalStream,
+            )
+          : quarkClient;
+      providers.add(
+        QuarkDriveProvider(
+          client: effectiveClient,
+          mountId: mount.id,
+          mountName: mount.name,
+          rootFolderFid: mount.rootPath.trim().isEmpty || mount.rootPath.trim() == '/'
+              ? '0'
+              : mount.rootPath.trim(),
+        ),
+      );
+      hasQuarkPersonalDrive = true;
+    } else {
+      providers.add(WebDavAlistProvider(mount: mount, dio: dio));
+    }
+  }
+
+  // 若用户在设置中心配置了夸克 Cookie 且尚未手动添加夸克挂载，自动启用默认个人夸克网盘直连源
+  if (!hasQuarkPersonalDrive && quarkClient.hasCookie) {
+    providers.add(QuarkDriveProvider(client: quarkClient));
+  }
+
+  // 始终注册夸克分享直连源（不参与搜索，仅服务于粘贴分享链接直看与观看历史续播）
+  providers.add(QuarkShareDirectProvider(client: quarkClient));
+
+  // 全引擎共用的夸克分享链接展开与原画播放钩子
+  Future<List<PlayRoute>> quarkExpander(String shareUrl) {
+    return quarkClient.expandShareToRoutes(shareUrl);
+  }
+
+  Future<PlayStream?> quarkPlayer(EpisodeItem ep) async {
+    return quarkClient.resolveEpisodePlayStream(ep);
   }
 
   // 2. 已启用的在线插件规则
@@ -163,9 +229,33 @@ final activeMediaProvidersProvider = Provider<List<MediaProvider>>((ref) {
       case PluginEngineType.xpath:
         providers.add(XPathPluginEngine(manifest: plugin, dio: dio, sniffer: sniffer));
       case PluginEngineType.tvboxT4:
-        providers.add(TvBoxT4PluginEngine(manifest: plugin, dio: dio, sniffer: sniffer));
+        providers.add(
+          TvBoxT4PluginEngine(
+            manifest: plugin,
+            dio: dio,
+            sniffer: sniffer,
+            quarkShareExpander: quarkClient.hasCookie ? quarkExpander : null,
+            quarkSharePlayer: quarkClient.hasCookie ? quarkPlayer : null,
+          ),
+        );
       case PluginEngineType.jsRule:
-        providers.add(JsRulePluginEngine(manifest: plugin, dio: dio, sniffer: sniffer));
+        providers.add(
+          JsRulePluginEngine(
+            manifest: plugin,
+            dio: dio,
+            sniffer: sniffer,
+            quarkShareExpander: quarkClient.hasCookie ? quarkExpander : null,
+            quarkSharePlayer: quarkClient.hasCookie ? quarkPlayer : null,
+          ),
+        );
+      case PluginEngineType.quarkPanSearch:
+        providers.add(
+          QuarkPanSearchPluginEngine(
+            manifest: plugin,
+            dio: dio,
+            quarkClient: quarkClient,
+          ),
+        );
       case PluginEngineType.staticCatalog:
         providers.add(StaticCatalogPluginEngine(manifest: plugin));
       case PluginEngineType.alistWebdav:

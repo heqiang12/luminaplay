@@ -18,6 +18,10 @@ class AppSettings {
     this.defaultPlaybackSpeed = 1.0,
     this.autoPlayNextEpisode = true,
     this.darkMode = true,
+    this.quarkCookie = '',
+    this.quarkTempFolder = 'LuminaPlay临时播放',
+    this.quarkMaxTempFiles = 15,
+    this.quarkPreferOriginal = true,
   });
 
   /// 发现页影视榜单来源偏好：'auto'（智能回退）| 'douban'（国内直连豆瓣）| 'tmdb'（优先 TMDB）
@@ -34,7 +38,14 @@ class AppSettings {
   final bool autoPlayNextEpisode;
   final bool darkMode;
 
+  /// 夸克网盘直连配置（用于个人盘搜索、网盘影视源分享展开与 VIP 原画直链播放）
+  final String quarkCookie;
+  final String quarkTempFolder;
+  final int quarkMaxTempFiles;
+  final bool quarkPreferOriginal;
+
   bool get hasTmdbApiKey => tmdbApiKey.trim().isNotEmpty;
+  bool get hasQuarkCookie => quarkCookie.trim().isNotEmpty;
 
   AppSettings copyWith({
     String? metadataSource,
@@ -49,6 +60,10 @@ class AppSettings {
     double? defaultPlaybackSpeed,
     bool? autoPlayNextEpisode,
     bool? darkMode,
+    String? quarkCookie,
+    String? quarkTempFolder,
+    int? quarkMaxTempFiles,
+    bool? quarkPreferOriginal,
   }) {
     return AppSettings(
       metadataSource: metadataSource ?? this.metadataSource,
@@ -63,6 +78,10 @@ class AppSettings {
       defaultPlaybackSpeed: defaultPlaybackSpeed ?? this.defaultPlaybackSpeed,
       autoPlayNextEpisode: autoPlayNextEpisode ?? this.autoPlayNextEpisode,
       darkMode: darkMode ?? this.darkMode,
+      quarkCookie: quarkCookie ?? this.quarkCookie,
+      quarkTempFolder: quarkTempFolder ?? this.quarkTempFolder,
+      quarkMaxTempFiles: quarkMaxTempFiles ?? this.quarkMaxTempFiles,
+      quarkPreferOriginal: quarkPreferOriginal ?? this.quarkPreferOriginal,
     );
   }
 }
@@ -97,6 +116,10 @@ class SettingsRepository {
       defaultPlaybackSpeed: double.tryParse(map['default_playback_speed'] ?? '') ?? 1.0,
       autoPlayNextEpisode: (map['auto_play_next_episode'] ?? 'true') == 'true',
       darkMode: (map['dark_mode'] ?? 'true') == 'true',
+      quarkCookie: (map['quark_cookie'] ?? '').trim(),
+      quarkTempFolder: nonEmpty('quark_temp_folder', 'LuminaPlay临时播放'),
+      quarkMaxTempFiles: int.tryParse(map['quark_max_temp_files'] ?? '') ?? 15,
+      quarkPreferOriginal: (map['quark_prefer_original'] ?? 'true') == 'true',
     );
   }
 
@@ -116,6 +139,12 @@ class SettingsRepository {
       'default_playback_speed': settings.defaultPlaybackSpeed.toString(),
       'auto_play_next_episode': settings.autoPlayNextEpisode.toString(),
       'dark_mode': settings.darkMode.toString(),
+      'quark_cookie': settings.quarkCookie.trim(),
+      'quark_temp_folder': settings.quarkTempFolder.trim().isEmpty
+          ? 'LuminaPlay临时播放'
+          : settings.quarkTempFolder.trim(),
+      'quark_max_temp_files': settings.quarkMaxTempFiles.clamp(3, 100).toString(),
+      'quark_prefer_original': settings.quarkPreferOriginal.toString(),
     };
 
     await _database.db.transaction((txn) async {

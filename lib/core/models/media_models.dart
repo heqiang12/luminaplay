@@ -500,11 +500,11 @@ class PluginSubscription {
   }
 }
 
-/// 网盘协议类型（兼容 WebDAV / AList / 预留夸克原生直连）
+/// 网盘协议类型（兼容 WebDAV / AList / 夸克原生直连）
 enum CloudMountProtocol {
   webdav('webdav', 'WebDAV'),
   alistApi('alist_api', 'AList / OpenList'),
-  quarkNative('quark_native', '夸克原生（预留）');
+  quarkNative('quark_native', '夸克网盘（原生直连）');
 
   const CloudMountProtocol(this.code, this.label);
 

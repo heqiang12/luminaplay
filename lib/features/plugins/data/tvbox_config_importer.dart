@@ -141,22 +141,25 @@ class TvBoxConfigImporter {
         continue;
       }
 
-      // 2. TVBox type=3 中的 DRPY / 跨平台 JS 规则站点（非安卓 .jar）
+      // 2. TVBox type=3 中的 DRPY2 / CatVodOpen 跨平台 JS 规则站点（非安卓 .jar）
       if (type == 3) {
         final apiLower = api.toLowerCase();
         final extLower = ext.toLowerCase();
-        final isJsSite = extLower.endsWith('.js') ||
-            apiLower.endsWith('.js') ||
-            apiLower.contains('drpy');
+        final extIsJsFile = extLower.endsWith('.js') || extLower.contains('.js?');
+        final apiIsJsFile = apiLower.endsWith('.js') || apiLower.contains('.js?');
+        final isJsSite = extIsJsFile || apiIsJsFile || apiLower.contains('drpy');
         if (isJsSite) {
-          final rawScriptTarget = extLower.endsWith('.js') ? ext : api;
+          final rawScriptTarget = extIsJsFile ? ext : api;
           final resolvedScriptUrl = resolveRelativeUrl(rawScriptTarget);
           if (resolvedScriptUrl.startsWith('http://') || resolvedScriptUrl.startsWith('https://')) {
-            final dedupKey = 'js:$resolvedScriptUrl';
+            final extraExt = (!extIsJsFile && ext.isNotEmpty) ? ext : '';
+            final dedupKey = 'js:$resolvedScriptUrl:$extraExt';
             if (!seenKeys.add(dedupKey)) continue;
 
+            final isCatVod = apiLower.contains('_open.js') ||
+                resolvedScriptUrl.toLowerCase().contains('_open.js');
             final idHash = sha256
-                .convert(utf8.encode('tvbox_js:$name:$resolvedScriptUrl'))
+                .convert(utf8.encode('tvbox_js:$name:$resolvedScriptUrl:$extraExt'))
                 .toString()
                 .substring(0, 10);
             plugins.add(
@@ -173,13 +176,14 @@ class TvBoxConfigImporter {
                   MediaCategory.anime,
                   MediaCategory.variety,
                 ],
-                author: 'DRPY JS',
-                description: 'TVBox 跨平台 JS 规则',
+                author: isCatVod ? 'CatVodOpen JS' : 'DRPY2 JS',
+                description: isCatVod ? 'CatVodOpen 跨平台 JS 规则' : 'TVBox / DRPY2 跨平台 JS 规则',
                 enabled: true,
                 priority: 115 + plugins.length,
                 config: <String, dynamic>{
-                  'jsMode': 'drpy',
+                  'jsMode': isCatVod ? 'catvod' : 'drpy',
                   'scriptUrl': resolvedScriptUrl,
+                  if (extraExt.isNotEmpty) 'ext': extraExt,
                 },
               ),
             );
