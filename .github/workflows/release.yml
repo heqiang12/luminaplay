@@ -106,6 +106,24 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Configure Android Release Keystore (固定正式签名)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release-keystore.jks\n' \
+              "$ANDROID_KEYSTORE_PASSWORD" \
+              "$ANDROID_KEY_PASSWORD" \
+              "$ANDROID_KEY_ALIAS" > android/key.properties
+            echo "Fixed Android Release Keystore configured successfully."
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 未配置，回退至临时 debug 签名（不支持跨版本覆盖升级）"
+          fi
+
       - name: Build Android split-per-abi APKs
         run: |
           VER="${{ needs.prepare.outputs.version }}"

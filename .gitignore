@@ -50,6 +50,9 @@ app.*.map.json
 # Compiled release artifacts (publish via GitHub Releases instead of Git history)
 /dist/
 /android/build/
+/android/key.properties
+*.jks
+*.keystore
 *.apk
 *.aab
 *.msix
