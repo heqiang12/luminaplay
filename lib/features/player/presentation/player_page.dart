@@ -765,12 +765,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                                 ),
                                 Text(
                                   '${_session.currentMatch.providerName} · ${_session.currentRoute.name}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(color: Colors.white70, fontSize: 12),
                                 ),
                               ],
                             ),
                           ),
                           IconButton(
+                            visualDensity: VisualDensity.compact,
                             tooltip: '音轨与字幕轨',
                             icon: const Icon(Icons.subtitles_outlined, color: Colors.white),
                             onPressed: _showTracksSheet,
@@ -791,7 +794,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                                 )
                                 .toList(),
                             child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                               child: Text(
                                 '${_speed}x',
                                 style: const TextStyle(
@@ -801,16 +804,39 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                               ),
                             ),
                           ),
-                          TextButton.icon(
-                            onPressed: _showSwitchSourceSheet,
-                            icon: const Icon(Icons.swap_horiz_rounded, color: Colors.white, size: 18),
-                            label: const Text('换源', style: TextStyle(color: Colors.white)),
-                          ),
-                          TextButton.icon(
-                            onPressed: _showEpisodesSheet,
-                            icon: const Icon(Icons.playlist_play_rounded, color: Colors.white, size: 18),
-                            label: const Text('选集', style: TextStyle(color: Colors.white)),
-                          ),
+                          if (MediaQuery.sizeOf(context).width < 560) ...<Widget>[
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: '切换播放源',
+                              icon: const Icon(Icons.swap_horiz_rounded, color: Colors.white),
+                              onPressed: _showSwitchSourceSheet,
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: '选集与线路',
+                              icon: const Icon(Icons.playlist_play_rounded, color: Colors.white),
+                              onPressed: _showEpisodesSheet,
+                            ),
+                          ] else ...<Widget>[
+                            TextButton.icon(
+                              onPressed: _showSwitchSourceSheet,
+                              icon: const Icon(
+                                Icons.swap_horiz_rounded,
+                                color: Colors.white,
+                                size: 18,
+                              ),
+                              label: const Text('换源', style: TextStyle(color: Colors.white)),
+                            ),
+                            TextButton.icon(
+                              onPressed: _showEpisodesSheet,
+                              icon: const Icon(
+                                Icons.playlist_play_rounded,
+                                color: Colors.white,
+                                size: 18,
+                              ),
+                              label: const Text('选集', style: TextStyle(color: Colors.white)),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -881,6 +907,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                               ),
                               const Spacer(),
                               IconButton(
+                                visualDensity: VisualDensity.compact,
                                 tooltip: _volume == 0 ? '取消静音 (M)' : '静音 (M)',
                                 icon: Icon(
                                   _volume == 0
@@ -891,21 +918,22 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                                 ),
                                 onPressed: _toggleMute,
                               ),
-                              SizedBox(
-                                width: 96,
-                                child: Slider(
-                                  value: _volume,
-                                  min: 0,
-                                  max: 100,
-                                  onChanged: (v) async {
-                                    setState(() {
-                                      _volume = v;
-                                      if (v > 0) _volumeBeforeMute = v;
-                                    });
-                                    await _player.setVolume(v);
-                                  },
+                              if (MediaQuery.sizeOf(context).width >= 520)
+                                SizedBox(
+                                  width: 96,
+                                  child: Slider(
+                                    value: _volume,
+                                    min: 0,
+                                    max: 100,
+                                    onChanged: (v) async {
+                                      setState(() {
+                                        _volume = v;
+                                        if (v > 0) _volumeBeforeMute = v;
+                                      });
+                                      await _player.setVolume(v);
+                                    },
+                                  ),
                                 ),
-                              ),
                               if (_isMobilePlatform)
                                 IconButton(
                                   tooltip: _isLandscape ? '切换竖屏' : '横屏全屏',

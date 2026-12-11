@@ -93,6 +93,8 @@ class _HistoryTab extends ConsumerWidget {
                       ),
                       title: Text(
                         e.mediaTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
                       subtitle: Column(
@@ -104,6 +106,8 @@ class _HistoryTab extends ConsumerWidget {
                             '${e.episodeTitle.isNotEmpty ? e.episodeTitle : '第${e.episodeIndex}集'} · '
                             '${formatDurationMs(e.positionMs)} / ${formatDurationMs(e.durationMs)}'
                             '${e.isCompleted ? ' · 已看完' : ''}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
                           ),
                           const SizedBox(height: 6),
                           ClipRRect(
@@ -119,10 +123,15 @@ class _HistoryTab extends ConsumerWidget {
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
                           FilledButton.tonal(
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              visualDensity: VisualDensity.compact,
+                            ),
                             onPressed: () => context.push('/detail', extra: e.toMediaItem()),
                             child: const Text('继续看'),
                           ),
                           IconButton(
+                            visualDensity: VisualDensity.compact,
                             tooltip: '删除记录',
                             icon: const Icon(Icons.close_rounded, size: 18),
                             onPressed: () {
@@ -223,16 +232,22 @@ class _CloudMountsTab extends ConsumerWidget {
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(14),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    const Icon(Icons.cloud_queue_rounded, color: Color(0xFF22D3EE)),
-                    const SizedBox(width: 12),
-                    const Expanded(
-                      child: Text(
-                        '已完整兼容 AList / OpenList / 标准 WebDAV（并预留夸克原生协议位）。接入后，详情页将自动搜索网盘文件、按文件名识别季集，并置顶提供原画直连播放。',
-                      ),
+                    const Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Icon(Icons.cloud_queue_rounded, color: Color(0xFF22D3EE)),
+                        SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            '已完整兼容 AList / OpenList / 标准 WebDAV（并预留夸克原生协议位）。接入后，详情页将自动搜索网盘文件、按文件名识别季集，并置顶提供原画直连播放。',
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(height: 12),
                     FilledButton.icon(
                       key: const Key('add_cloud_mount_button'),
                       onPressed: () => _showMountDialog(context, ref),
@@ -253,40 +268,73 @@ class _CloudMountsTab extends ConsumerWidget {
               return Padding(
                 padding: const EdgeInsets.only(bottom: 10),
                 child: Card(
-                  child: ListTile(
-                    leading: const Icon(Icons.cloud_done_rounded, color: Color(0xFF22D3EE)),
-                    title: Text('${m.name} (${m.protocol.label})'),
-                    subtitle: Text('${m.baseUrl} · 根目录：${m.rootPath}'),
-                    trailing: Wrap(
-                      spacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 12, 10, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        TextButton(
-                          onPressed: () async {
-                            final ok = await WebDavAlistProvider(
-                              mount: m,
-                              dio: ref.read(dioProvider),
-                            ).testConnection();
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(ok ? '连接成功：${m.name}' : '连接失败，请检查地址与鉴权信息'),
-                                ),
-                              );
-                            }
-                          },
-                          child: const Text('测通'),
+                        Row(
+                          children: <Widget>[
+                            const Icon(Icons.cloud_done_rounded, color: Color(0xFF22D3EE)),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    '${m.name} (${m.protocol.label})',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontWeight: FontWeight.w600),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${m.baseUrl} · 根目录：${m.rootPath}',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context).textTheme.bodySmall,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Switch(
+                              value: m.enabled,
+                              onChanged: (v) {
+                                ref
+                                    .read(cloudMountsProvider.notifier)
+                                    .upsert(m.copyWith(enabled: v));
+                              },
+                            ),
+                          ],
                         ),
-                        Switch(
-                          value: m.enabled,
-                          onChanged: (v) {
-                            ref.read(cloudMountsProvider.notifier).upsert(m.copyWith(enabled: v));
-                          },
-                        ),
-                        IconButton(
-                          tooltip: '删除挂载',
-                          icon: const Icon(Icons.delete_outline_rounded),
-                          onPressed: () => ref.read(cloudMountsProvider.notifier).remove(m.id),
+                        const SizedBox(height: 6),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: <Widget>[
+                            TextButton(
+                              onPressed: () async {
+                                final ok = await WebDavAlistProvider(
+                                  mount: m,
+                                  dio: ref.read(dioProvider),
+                                ).testConnection();
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content:
+                                          Text(ok ? '连接成功：${m.name}' : '连接失败，请检查地址与鉴权信息'),
+                                    ),
+                                  );
+                                }
+                              },
+                              child: const Text('测通'),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: '删除挂载',
+                              icon: const Icon(Icons.delete_outline_rounded),
+                              onPressed: () => ref.read(cloudMountsProvider.notifier).remove(m.id),
+                            ),
+                          ],
                         ),
                       ],
                     ),

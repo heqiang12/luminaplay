@@ -451,94 +451,151 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: <Widget>[
-          // 1. 顶部影视信息卡
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
+          // 1. 顶部影视信息卡（移动端窄屏下操作按钮自动通栏独占一行，防止超长续播文案折行拥挤）
+          Builder(
+            builder: (context) {
+              final isNarrow = MediaQuery.sizeOf(context).width < 600;
+              final actionButtons = Wrap(
+                spacing: 10,
+                runSpacing: 8,
                 children: <Widget>[
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: SizedBox(
-                      width: 112,
-                      height: 162,
-                      child: _media.posterUrl.isNotEmpty
-                          ? CachedNetworkImage(
-                              imageUrl: _media.posterUrl,
-                              fit: BoxFit.cover,
-                              errorWidget: (_, _, _) => _defaultPoster(),
-                            )
-                          : _defaultPoster(),
+                  FilledButton.icon(
+                    key: const Key('primary_resume_play_button'),
+                    onPressed: _loadingSources ? null : () => _launchSmartResume(history),
+                    icon: const Icon(Icons.play_arrow_rounded),
+                    label: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: isNarrow ? MediaQuery.sizeOf(context).width - 112 : 420,
+                      ),
+                      child: Text(
+                        history != null
+                            ? '继续观看 · ${history.providerName} ${history.episodeTitle.isNotEmpty ? history.episodeTitle : '第${history.episodeIndex}集'} (${formatDurationMs(history.positionMs)})'
+                            : '立即播放',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
                   ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Text(
-                          _media.title,
-                          style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
-                        ),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: <Widget>[
-                            Chip(label: Text(_media.category.label)),
-                            if (_media.year.isNotEmpty) Chip(label: Text(_media.year)),
-                            if (_media.totalEpisodes != null && _media.totalEpisodes! > 0)
-                              Chip(label: Text('共 ${_media.totalEpisodes} 集')),
-                            if (_media.rating > 0)
-                              Chip(
-                                avatar: const Icon(Icons.star_rounded, size: 16, color: Colors.amber),
-                                label: Text(_media.rating.toStringAsFixed(1)),
-                              ),
-                            ..._media.genres.map((g) => Chip(label: Text(g))),
-                          ],
-                        ),
-                        if (_media.overview.isNotEmpty) ...<Widget>[
-                          const SizedBox(height: 10),
-                          Text(
-                            _media.overview,
-                            maxLines: 4,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                  color: colorScheme.onSurfaceVariant,
-                                ),
-                          ),
-                        ],
-                        const SizedBox(height: 14),
-                        Wrap(
-                          spacing: 10,
-                          runSpacing: 8,
-                          children: <Widget>[
-                            FilledButton.icon(
-                              key: const Key('primary_resume_play_button'),
-                              onPressed: _loadingSources ? null : () => _launchSmartResume(history),
-                              icon: const Icon(Icons.play_arrow_rounded),
-                              label: Text(
-                                history != null
-                                    ? '继续观看 · ${history.providerName} ${history.episodeTitle.isNotEmpty ? history.episodeTitle : '第${history.episodeIndex}集'} (${formatDurationMs(history.positionMs)})'
-                                    : '立即播放',
-                              ),
-                            ),
-                            OutlinedButton.icon(
-                              onPressed: () => ref.read(favoritesProvider.notifier).toggle(_media),
-                              icon: Icon(isFav ? Icons.bookmark_added : Icons.bookmark_add_outlined),
-                              label: Text(isFav ? '已追剧' : '加入追剧'),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
+                  OutlinedButton.icon(
+                    onPressed: () => ref.read(favoritesProvider.notifier).toggle(_media),
+                    icon: Icon(isFav ? Icons.bookmark_added : Icons.bookmark_add_outlined),
+                    label: Text(isFav ? '已追剧' : '加入追剧'),
                   ),
                 ],
-              ),
-            ),
+              );
+
+              return Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: SizedBox(
+                              width: isNarrow ? 92 : 112,
+                              height: isNarrow ? 132 : 162,
+                              child: _media.posterUrl.isNotEmpty
+                                  ? CachedNetworkImage(
+                                      imageUrl: _media.posterUrl,
+                                      fit: BoxFit.cover,
+                                      errorWidget: (_, _, _) => _defaultPoster(),
+                                    )
+                                  : _defaultPoster(),
+                            ),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  _media.title,
+                                  style: (isNarrow
+                                          ? Theme.of(context).textTheme.titleLarge
+                                          : Theme.of(context).textTheme.headlineSmall)
+                                      ?.copyWith(fontWeight: FontWeight.w700),
+                                ),
+                                const SizedBox(height: 6),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: <Widget>[
+                                    Chip(
+                                      visualDensity: VisualDensity.compact,
+                                      label: Text(_media.category.label),
+                                    ),
+                                    if (_media.year.isNotEmpty)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        label: Text(_media.year),
+                                      ),
+                                    if (_media.totalEpisodes != null && _media.totalEpisodes! > 0)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        label: Text('共 ${_media.totalEpisodes} 集'),
+                                      ),
+                                    if (_media.rating > 0)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        avatar: const Icon(
+                                          Icons.star_rounded,
+                                          size: 16,
+                                          color: Colors.amber,
+                                        ),
+                                        label: Text(_media.rating.toStringAsFixed(1)),
+                                      ),
+                                    ..._media.genres.take(isNarrow ? 3 : 6).map(
+                                          (g) => Chip(
+                                            visualDensity: VisualDensity.compact,
+                                            label: Text(g),
+                                          ),
+                                        ),
+                                  ],
+                                ),
+                                if (_media.overview.isNotEmpty && !isNarrow) ...<Widget>[
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    _media.overview,
+                                    maxLines: 4,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                          color: colorScheme.onSurfaceVariant,
+                                        ),
+                                  ),
+                                ],
+                                if (!isNarrow) ...<Widget>[
+                                  const SizedBox(height: 14),
+                                  actionButtons,
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (_media.overview.isNotEmpty && isNarrow) ...<Widget>[
+                        const SizedBox(height: 10),
+                        Text(
+                          _media.overview,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                        ),
+                      ],
+                      if (isNarrow) ...<Widget>[
+                        const SizedBox(height: 12),
+                        actionButtons,
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            },
           ),
 
           const SizedBox(height: 18),
@@ -550,8 +607,10 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
             spacing: 8,
             runSpacing: 6,
             children: <Widget>[
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
                   Text(
                     '聚合播放源',
@@ -559,8 +618,7 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
                           fontWeight: FontWeight.w700,
                         ),
                   ),
-                  if (!_loadingSources && providerGroups.isNotEmpty) ...<Widget>[
-                    const SizedBox(width: 8),
+                  if (!_loadingSources && providerGroups.isNotEmpty)
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                       decoration: BoxDecoration(
@@ -574,10 +632,10 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
                             ),
                       ),
                     ),
-                  ],
-                  const SizedBox(width: 10),
                   Text(
                     '当前搜索词：$_searchKeyword',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: colorScheme.onSurfaceVariant,
                         ),
@@ -898,11 +956,12 @@ class _ProviderPickerDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final maxH = (MediaQuery.sizeOf(context).height * 0.58).clamp(200.0, 420.0);
     return AlertDialog(
       title: Text('选择播放源（共 ${groups.length} 个）'),
       content: SizedBox(
         width: 480,
-        height: 420,
+        height: maxH,
         child: ListView.separated(
           itemCount: groups.length,
           separatorBuilder: (_, _) => const Divider(height: 1),

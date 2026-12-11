@@ -234,7 +234,11 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
       length: 2,
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('插件与规则仓库'),
+          title: Text(
+            MediaQuery.sizeOf(context).width < 500 ? '插件仓库' : '插件与规则仓库',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
           actions: <Widget>[
             IconButton(
               key: const Key('github_batch_import_button'),
@@ -446,106 +450,140 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                         itemBuilder: (context, index) {
                           final p = filteredPlugins[index];
                           final health = healthMap[p.id];
+                          final engineTag = switch (p.engine) {
+                            PluginEngineType.xpath => 'XP',
+                            PluginEngineType.tvboxT4 => 'T4',
+                            PluginEngineType.jsRule => 'JS',
+                            PluginEngineType.staticCatalog => 'CC',
+                            PluginEngineType.alistWebdav => '网盘',
+                            PluginEngineType.cmsJson => 'CMS',
+                          };
                           return Card(
-                            child: ListTile(
-                              leading: CircleAvatar(
-                                child: Text(
-                                  switch (p.engine) {
-                                    PluginEngineType.xpath => 'XP',
-                                    PluginEngineType.tvboxT4 => 'T4',
-                                    PluginEngineType.jsRule => 'JS',
-                                    PluginEngineType.staticCatalog => 'CC',
-                                    PluginEngineType.alistWebdav => '网盘',
-                                    PluginEngineType.cmsJson => 'CMS',
-                                  },
-                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                                ),
-                              ),
-                              title: Row(
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 12, 10, 8),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: <Widget>[
-                                  Expanded(
-                                    child: Text(
-                                      p.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontWeight: FontWeight.w600),
-                                    ),
-                                  ),
-                                  if (health != null) ...<Widget>[
-                                    const SizedBox(width: 6),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 6,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: switch (health.status) {
-                                          PluginHealthStatus.healthy =>
-                                            Colors.green.withValues(alpha: 0.18),
-                                          PluginHealthStatus.empty =>
-                                            Colors.amber.withValues(alpha: 0.18),
-                                          PluginHealthStatus.timeout ||
-                                          PluginHealthStatus.error =>
-                                            Colors.redAccent.withValues(alpha: 0.18),
-                                        },
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Text(
-                                        health.status == PluginHealthStatus.healthy
-                                            ? '${health.latencyMs}ms'
-                                            : health.status.label,
-                                        style: TextStyle(
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: switch (health.status) {
-                                            PluginHealthStatus.healthy => Colors.greenAccent,
-                                            PluginHealthStatus.empty => Colors.amber,
-                                            PluginHealthStatus.timeout ||
-                                            PluginHealthStatus.error =>
-                                              Colors.redAccent,
-                                          },
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.center,
+                                    children: <Widget>[
+                                      CircleAvatar(
+                                        radius: 19,
+                                        child: Text(
+                                          engineTag,
+                                          style: const TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w700,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                  ],
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    padding:
-                                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .surfaceContainerHighest,
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: Text(
-                                      'v${p.version} · ${p.engine.label}',
-                                      style: const TextStyle(fontSize: 11),
-                                    ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: <Widget>[
+                                            Text(
+                                              p.name,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontSize: 15,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 2),
+                                            Text(
+                                              health != null
+                                                  ? '${health.message} · ${p.description.isNotEmpty ? p.description : p.baseUrl}'
+                                                  : (p.description.isNotEmpty
+                                                      ? p.description
+                                                      : p.baseUrl),
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodySmall
+                                                  ?.copyWith(
+                                                    color: Theme.of(context)
+                                                        .colorScheme
+                                                        .onSurfaceVariant,
+                                                  ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      Switch(
+                                        value: p.enabled,
+                                        onChanged: (v) {
+                                          ref
+                                              .read(installedPluginsProvider.notifier)
+                                              .toggleEnabled(p.id, v);
+                                        },
+                                      ),
+                                    ],
                                   ),
-                                ],
-                              ),
-                              subtitle: Padding(
-                                padding: const EdgeInsets.only(top: 4),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: <Widget>[
-                                    Text(
-                                      health != null
-                                          ? '${health.message} · ${p.description.isNotEmpty ? p.description : p.baseUrl}'
-                                          : (p.description.isNotEmpty
-                                              ? p.description
-                                              : p.baseUrl),
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    if (p.groups.isNotEmpty) ...<Widget>[
-                                      const SizedBox(height: 6),
-                                      Wrap(
-                                        spacing: 6,
-                                        runSpacing: 4,
-                                        children: p.groups
-                                            .map(
+                                  const SizedBox(height: 8),
+                                  Row(
+                                    children: <Widget>[
+                                      Expanded(
+                                        child: Wrap(
+                                          spacing: 6,
+                                          runSpacing: 4,
+                                          crossAxisAlignment: WrapCrossAlignment.center,
+                                          children: <Widget>[
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 7,
+                                                vertical: 2,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: Theme.of(context)
+                                                    .colorScheme
+                                                    .surfaceContainerHighest,
+                                                borderRadius: BorderRadius.circular(6),
+                                              ),
+                                              child: Text(
+                                                'v${p.version} · ${p.engine.label}',
+                                                style: const TextStyle(fontSize: 11),
+                                              ),
+                                            ),
+                                            if (health != null)
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 6,
+                                                  vertical: 2,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: switch (health.status) {
+                                                    PluginHealthStatus.healthy =>
+                                                      Colors.green.withValues(alpha: 0.18),
+                                                    PluginHealthStatus.empty =>
+                                                      Colors.amber.withValues(alpha: 0.18),
+                                                    PluginHealthStatus.timeout ||
+                                                    PluginHealthStatus.error =>
+                                                      Colors.redAccent.withValues(alpha: 0.18),
+                                                  },
+                                                  borderRadius: BorderRadius.circular(6),
+                                                ),
+                                                child: Text(
+                                                  health.status == PluginHealthStatus.healthy
+                                                      ? '${health.latencyMs}ms'
+                                                      : health.status.label,
+                                                  style: TextStyle(
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: switch (health.status) {
+                                                      PluginHealthStatus.healthy =>
+                                                        Colors.greenAccent,
+                                                      PluginHealthStatus.empty => Colors.amber,
+                                                      PluginHealthStatus.timeout ||
+                                                      PluginHealthStatus.error =>
+                                                        Colors.redAccent,
+                                                    },
+                                                  ),
+                                                ),
+                                              ),
+                                            ...p.groups.map(
                                               (g) => Container(
                                                 padding: const EdgeInsets.symmetric(
                                                   horizontal: 7,
@@ -563,48 +601,39 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                                                   style: const TextStyle(fontSize: 11),
                                                 ),
                                               ),
-                                            )
-                                            .toList(),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: '设置分组',
+                                        icon: const Icon(Icons.label_outline_rounded, size: 19),
+                                        onPressed: () => _showEditGroupsDialog(p, allGroups),
+                                      ),
+                                      IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: '实时自测规则',
+                                        icon: const Icon(Icons.bug_report_outlined, size: 19),
+                                        onPressed: () => _showRuleTesterDialog(p),
+                                      ),
+                                      IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: '编辑规则 JSON',
+                                        icon: const Icon(Icons.edit_outlined, size: 19),
+                                        onPressed: () => _showImportOrEditDialog(existing: p),
+                                      ),
+                                      IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: '删除规则',
+                                        icon: const Icon(Icons.delete_outline_rounded, size: 19),
+                                        onPressed: () {
+                                          ref
+                                              .read(installedPluginsProvider.notifier)
+                                              .deletePlugin(p.id);
+                                        },
                                       ),
                                     ],
-                                  ],
-                                ),
-                              ),
-                              trailing: Wrap(
-                                spacing: 2,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: <Widget>[
-                                  IconButton(
-                                    tooltip: '设置分组',
-                                    icon: const Icon(Icons.label_outline_rounded, size: 20),
-                                    onPressed: () => _showEditGroupsDialog(p, allGroups),
-                                  ),
-                                  IconButton(
-                                    tooltip: '实时自测规则',
-                                    icon: const Icon(Icons.bug_report_outlined, size: 20),
-                                    onPressed: () => _showRuleTesterDialog(p),
-                                  ),
-                                  IconButton(
-                                    tooltip: '编辑规则 JSON',
-                                    icon: const Icon(Icons.edit_outlined, size: 20),
-                                    onPressed: () => _showImportOrEditDialog(existing: p),
-                                  ),
-                                  Switch(
-                                    value: p.enabled,
-                                    onChanged: (v) {
-                                      ref
-                                          .read(installedPluginsProvider.notifier)
-                                          .toggleEnabled(p.id, v);
-                                    },
-                                  ),
-                                  IconButton(
-                                    tooltip: '删除规则',
-                                    icon: const Icon(Icons.delete_outline_rounded, size: 20),
-                                    onPressed: () {
-                                      ref
-                                          .read(installedPluginsProvider.notifier)
-                                          .deletePlugin(p.id);
-                                    },
                                   ),
                                 ],
                               ),
@@ -629,19 +658,25 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                     Card(
                       child: Padding(
                         padding: const EdgeInsets.all(14),
-                        child: Row(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            const Icon(Icons.cloud_sync_rounded),
-                            const SizedBox(width: 12),
-                            const Expanded(
-                              child: Text(
-                                '订阅远程 index.json 规则仓库（自动兼容星幕/Kazumi 格式、GitHub 网页链接与单条规则链接），或直接使用「一键导入仓库」批量拉取全部 JSON 规则。',
-                              ),
+                            const Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Icon(Icons.cloud_sync_rounded),
+                                SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    '订阅远程 index.json 规则仓库（自动兼容星幕/Kazumi 格式、GitHub 网页链接与单条规则链接），或直接使用「一键导入仓库」批量拉取全部 JSON / JS 规则。',
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 8),
+                            const SizedBox(height: 12),
                             Wrap(
                               spacing: 8,
-                              runSpacing: 6,
+                              runSpacing: 8,
                               children: <Widget>[
                                 FilledButton.tonalIcon(
                                   onPressed: _showGitHubBatchImportDialog,
@@ -1716,7 +1751,7 @@ class _BatchHealthCheckDialogState extends ConsumerState<_BatchHealthCheckDialog
       title: Text('批量测活（共 ${widget.targets.length} 条源）'),
       content: SizedBox(
         width: 560,
-        height: 420,
+        height: (MediaQuery.sizeOf(context).height * 0.56).clamp(180.0, 420.0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[

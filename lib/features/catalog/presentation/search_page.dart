@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/media_models.dart';
+import '../../detail/presentation/media_detail_page.dart';
 import '../../plugins/providers/plugin_providers.dart';
 import '../providers/catalog_providers.dart';
 import 'widgets/media_poster_card.dart';
@@ -75,12 +76,18 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                         onChanged: (_) => setState(() {}),
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    FilledButton.icon(
-                      onPressed: _triggerSearch,
-                      icon: const Icon(Icons.search_rounded),
-                      label: const Text('搜索'),
-                    ),
+                    const SizedBox(width: 8),
+                    if (MediaQuery.sizeOf(context).width < 460)
+                      FilledButton(
+                        onPressed: _triggerSearch,
+                        child: const Text('搜索'),
+                      )
+                    else
+                      FilledButton.icon(
+                        onPressed: _triggerSearch,
+                        icon: const Icon(Icons.search_rounded),
+                        label: const Text('搜索'),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -183,7 +190,13 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                                             directProviderId: m.providerId,
                                             directProviderItemId: m.itemId,
                                           );
-                                          context.push('/detail', extra: item);
+                                          context.push(
+                                            '/detail',
+                                            extra: MediaDetailRouteArgs(
+                                              media: item,
+                                              initialMatch: m,
+                                            ),
+                                          );
                                         },
                                       ),
                                     );

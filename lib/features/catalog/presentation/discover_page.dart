@@ -36,36 +36,42 @@ class DiscoverPage extends ConsumerWidget {
     final mode = ref.watch(discoverModeProvider);
     final filter = ref.watch(discoverFilterProvider);
     final historyAsync = ref.watch(watchHistoryProvider);
+    final isCompactWidth = MediaQuery.sizeOf(context).width < 600;
 
     return Scaffold(
       appBar: AppBar(
         title: Row(
+          mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            const Text('聚合发现'),
-            const SizedBox(width: 14),
-            SegmentedButton<DiscoverMode>(
-              key: const Key('discover_mode_switcher'),
-              showSelectedIcon: false,
-              style: const ButtonStyle(
-                visualDensity: VisualDensity.compact,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            if (!isCompactWidth) ...<Widget>[
+              const Text('聚合发现'),
+              const SizedBox(width: 14),
+            ],
+            Flexible(
+              child: SegmentedButton<DiscoverMode>(
+                key: const Key('discover_mode_switcher'),
+                showSelectedIcon: false,
+                style: const ButtonStyle(
+                  visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                segments: const <ButtonSegment<DiscoverMode>>[
+                  ButtonSegment<DiscoverMode>(
+                    value: DiscoverMode.metadata,
+                    label: Text('影视榜单'),
+                  ),
+                  ButtonSegment<DiscoverMode>(
+                    value: DiscoverMode.sources,
+                    label: Text('片源直览'),
+                  ),
+                ],
+                selected: <DiscoverMode>{mode},
+                onSelectionChanged: (next) {
+                  if (next.isNotEmpty) {
+                    ref.read(discoverModeProvider.notifier).setMode(next.first);
+                  }
+                },
               ),
-              segments: const <ButtonSegment<DiscoverMode>>[
-                ButtonSegment<DiscoverMode>(
-                  value: DiscoverMode.metadata,
-                  label: Text('影视榜单'),
-                ),
-                ButtonSegment<DiscoverMode>(
-                  value: DiscoverMode.sources,
-                  label: Text('片源直览'),
-                ),
-              ],
-              selected: <DiscoverMode>{mode},
-              onSelectionChanged: (next) {
-                if (next.isNotEmpty) {
-                  ref.read(discoverModeProvider.notifier).setMode(next.first);
-                }
-              },
             ),
           ],
         ),
@@ -499,11 +505,18 @@ class DiscoverPage extends ConsumerWidget {
                       ),
                     ),
                   ),
-                  TextButton.icon(
-                    onPressed: () => context.go('/plugins'),
-                    icon: const Icon(Icons.tune_rounded, size: 17),
-                    label: const Text('管源/分组'),
-                  ),
+                  if (MediaQuery.sizeOf(context).width < 520)
+                    IconButton(
+                      tooltip: '管理播放源与分组',
+                      onPressed: () => context.go('/plugins'),
+                      icon: const Icon(Icons.tune_rounded, size: 20),
+                    )
+                  else
+                    TextButton.icon(
+                      onPressed: () => context.go('/plugins'),
+                      icon: const Icon(Icons.tune_rounded, size: 17),
+                      label: const Text('管源/分组'),
+                    ),
                 ],
               ),
               const SizedBox(height: 8),
