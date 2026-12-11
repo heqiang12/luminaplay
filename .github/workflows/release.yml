@@ -1,0 +1,161 @@
+name: 双端正式版自动打包与发布 (Windows + Android)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布版本号标签（例如 v1.0.1）'
+        required: true
+        default: 'v1.0.1'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: 解析发布版本号
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+    steps:
+      - id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          BUILD_NUM="${{ github.run_number }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUM" >> "$GITHUB_OUTPUT"
+          echo "Preparing release tag=$TAG version=$VERSION build=$BUILD_NUM"
+
+  build-windows:
+    name: 构建 Windows x64 便携正式版
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup NuGet (flutter_inappwebview_windows 依赖)
+        uses: nuget/setup-nuget@v2
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows Release
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $num = "${{ needs.prepare.outputs.build_number }}"
+          flutter build windows --release --build-name=$ver --build-number=$num --dart-define="APP_VERSION=$ver"
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.prepare.outputs.tag }}"
+          $zipName = "LuminaPlay-$tag-windows-x64-portable.zip"
+          Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath $zipName -Force
+          Get-Item $zipName | Select-Object Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: LuminaPlay-*-windows-x64-portable.zip
+          retention-days: 7
+
+  build-android:
+    name: 构建 Android 分架构正式版 APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Android split-per-abi APKs
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          NUM="${{ needs.prepare.outputs.build_number }}"
+          flutter build apk --release --split-per-abi \
+            --build-name="$VER" \
+            --build-number="$NUM" \
+            --dart-define="APP_VERSION=$VER"
+
+      - name: Rename Android APKs
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          mkdir -p android-dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "android-dist/LuminaPlay-${TAG}-android-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "android-dist/LuminaPlay-${TAG}-android-armeabi-v7a.apk"
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "android-dist/LuminaPlay-${TAG}-android-x86_64.apk"
+          ls -lh android-dist/
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: android-dist/*.apk
+          retention-days: 7
+
+  publish-release:
+    name: 生成校验并发布 GitHub Release
+    needs: [prepare, build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute SHA-256 checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "星幕 · LuminaPlay $TAG" \
+              --generate-notes
+          fi

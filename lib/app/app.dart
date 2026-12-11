@@ -6,7 +6,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/constants/app_constants.dart';
 import '../core/providers/storage_providers.dart';
+import '../features/catalog/providers/catalog_providers.dart';
+import '../features/plugins/domain/plugin_models.dart';
 import '../features/plugins/providers/plugin_providers.dart';
+import '../features/settings/providers/update_providers.dart';
 import 'router.dart';
 import 'theme.dart';
 
@@ -54,10 +57,32 @@ class _LuminaPlayAppState extends ConsumerState<LuminaPlayApp> {
 
       // 2. 若开启自动热更新且已配置订阅仓库，则静默比对远程 index.json 增量更新
       final settings = await ref.read(appSettingsProvider.future);
-      if (!settings.autoUpdatePlugins) return;
-      final subs = await ref.read(subscriptionRepositoryProvider).getEnabled();
-      if (subs.isEmpty) return;
-      await ref.read(installedPluginsProvider.notifier).checkAndUpdateAll();
+      if (settings.autoUpdatePlugins) {
+        final subs = await ref.read(subscriptionRepositoryProvider).getEnabled();
+        if (subs.isNotEmpty) {
+          unawaited(
+            ref
+                .read(installedPluginsProvider.notifier)
+                .checkAndUpdateAll()
+                .catchError((_) => const PluginUpdateReport()),
+          );
+        }
+      }
+
+      // 3. 若开启客户端版本自动检测，则静默检查 GitHub Releases 最新版本（不弹窗打扰，在设置 Tab 显示更新红点）
+      if (settings.autoCheckAppUpdate) {
+        try {
+          final info = await ref
+              .read(appUpdateServiceProvider)
+              .checkForUpdate(dio: ref.read(dioProvider))
+              .timeout(const Duration(seconds: 10));
+          if (mounted && info.hasUpdate) {
+            ref.read(availableAppUpdateProvider.notifier).setRelease(info);
+          }
+        } catch (_) {
+          // 网络不通时静默忽略
+        }
+      }
     } catch (_) {
       // 启动后台静默任务绝不阻塞主界面渲染
     }

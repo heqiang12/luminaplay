@@ -12,6 +12,8 @@ class AppSettings {
     this.tmdbBackdropBase = AppConstants.defaultTmdbBackdropBase,
     this.bangumiApiBase = AppConstants.defaultBangumiApiBase,
     this.autoUpdatePlugins = true,
+    this.autoCheckAppUpdate = true,
+    this.updateMirrorPrefix = '',
     this.defaultPlaybackSpeed = 1.0,
     this.autoPlayNextEpisode = true,
     this.darkMode = true,
@@ -23,6 +25,8 @@ class AppSettings {
   final String tmdbBackdropBase;
   final String bangumiApiBase;
   final bool autoUpdatePlugins;
+  final bool autoCheckAppUpdate;
+  final String updateMirrorPrefix;
   final double defaultPlaybackSpeed;
   final bool autoPlayNextEpisode;
   final bool darkMode;
@@ -36,6 +40,8 @@ class AppSettings {
     String? tmdbBackdropBase,
     String? bangumiApiBase,
     bool? autoUpdatePlugins,
+    bool? autoCheckAppUpdate,
+    String? updateMirrorPrefix,
     double? defaultPlaybackSpeed,
     bool? autoPlayNextEpisode,
     bool? darkMode,
@@ -47,6 +53,8 @@ class AppSettings {
       tmdbBackdropBase: tmdbBackdropBase ?? this.tmdbBackdropBase,
       bangumiApiBase: bangumiApiBase ?? this.bangumiApiBase,
       autoUpdatePlugins: autoUpdatePlugins ?? this.autoUpdatePlugins,
+      autoCheckAppUpdate: autoCheckAppUpdate ?? this.autoCheckAppUpdate,
+      updateMirrorPrefix: updateMirrorPrefix ?? this.updateMirrorPrefix,
       defaultPlaybackSpeed: defaultPlaybackSpeed ?? this.defaultPlaybackSpeed,
       autoPlayNextEpisode: autoPlayNextEpisode ?? this.autoPlayNextEpisode,
       darkMode: darkMode ?? this.darkMode,
@@ -78,6 +86,8 @@ class SettingsRepository {
       tmdbBackdropBase: nonEmpty('tmdb_backdrop_base', AppConstants.defaultTmdbBackdropBase),
       bangumiApiBase: nonEmpty('bangumi_api_base', AppConstants.defaultBangumiApiBase),
       autoUpdatePlugins: (map['auto_update_plugins'] ?? 'true') == 'true',
+      autoCheckAppUpdate: (map['auto_check_app_update'] ?? 'true') == 'true',
+      updateMirrorPrefix: (map['update_mirror_prefix'] ?? '').trim(),
       defaultPlaybackSpeed: double.tryParse(map['default_playback_speed'] ?? '') ?? 1.0,
       autoPlayNextEpisode: (map['auto_play_next_episode'] ?? 'true') == 'true',
       darkMode: (map['dark_mode'] ?? 'true') == 'true',
@@ -92,6 +102,8 @@ class SettingsRepository {
       'tmdb_backdrop_base': settings.tmdbBackdropBase.trim(),
       'bangumi_api_base': settings.bangumiApiBase.trim(),
       'auto_update_plugins': settings.autoUpdatePlugins.toString(),
+      'auto_check_app_update': settings.autoCheckAppUpdate.toString(),
+      'update_mirror_prefix': settings.updateMirrorPrefix.trim(),
       'default_playback_speed': settings.defaultPlaybackSpeed.toString(),
       'auto_play_next_episode': settings.autoPlayNextEpisode.toString(),
       'dark_mode': settings.darkMode.toString(),

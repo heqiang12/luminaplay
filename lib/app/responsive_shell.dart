@@ -1,7 +1,9 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/constants/app_constants.dart';
+import '../features/settings/providers/update_providers.dart';
 
 /// 一级导航项定义
 class _NavItem {
@@ -45,7 +47,7 @@ const List<_NavItem> _navItems = <_NavItem>[
 ];
 
 /// Windows 宽屏（左侧 NavigationRail）与 Android 窄屏（底部 NavigationBar）自适应框架
-class ResponsiveShell extends StatelessWidget {
+class ResponsiveShell extends ConsumerWidget {
   const ResponsiveShell({
     super.key,
     required this.navigationShell,
@@ -60,11 +62,20 @@ class ResponsiveShell extends StatelessWidget {
     );
   }
 
+  Widget _wrapBadge(Widget icon, bool showBadge) {
+    if (!showBadge) return icon;
+    return Badge(
+      smallSize: 8,
+      child: icon,
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final width = MediaQuery.sizeOf(context).width;
     final isDesktop = width >= AppConstants.desktopBreakpoint;
     final isWideDesktop = width >= 1180;
+    final hasAppUpdate = ref.watch(availableAppUpdateProvider)?.hasUpdate == true;
 
     if (isDesktop) {
       return Scaffold(
@@ -104,15 +115,15 @@ class ResponsiveShell extends StatelessWidget {
                   ],
                 ),
               ),
-              destinations: _navItems
-                  .map(
-                    (item) => NavigationRailDestination(
-                      icon: Icon(item.icon),
-                      selectedIcon: Icon(item.selectedIcon),
-                      label: Text(item.label),
-                    ),
-                  )
-                  .toList(),
+              destinations: List<NavigationRailDestination>.generate(_navItems.length, (i) {
+                final item = _navItems[i];
+                final showDot = i == _navItems.length - 1 && hasAppUpdate;
+                return NavigationRailDestination(
+                  icon: _wrapBadge(Icon(item.icon), showDot),
+                  selectedIcon: _wrapBadge(Icon(item.selectedIcon), showDot),
+                  label: Text(item.label),
+                );
+              }),
             ),
             const VerticalDivider(width: 1, thickness: 1),
             Expanded(child: navigationShell),
@@ -127,15 +138,15 @@ class ResponsiveShell extends StatelessWidget {
         key: const Key('mobile_navigation_bar'),
         selectedIndex: navigationShell.currentIndex,
         onDestinationSelected: _onSelectIndex,
-        destinations: _navItems
-            .map(
-              (item) => NavigationDestination(
-                icon: Icon(item.icon),
-                selectedIcon: Icon(item.selectedIcon),
-                label: item.label,
-              ),
-            )
-            .toList(),
+        destinations: List<NavigationDestination>.generate(_navItems.length, (i) {
+          final item = _navItems[i];
+          final showDot = i == _navItems.length - 1 && hasAppUpdate;
+          return NavigationDestination(
+            icon: _wrapBadge(Icon(item.icon), showDot),
+            selectedIcon: _wrapBadge(Icon(item.selectedIcon), showDot),
+            label: item.label,
+          );
+        }),
       ),
     );
   }

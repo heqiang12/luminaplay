@@ -1,0 +1,47 @@
+name: CI 静态分析与全量测试
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze-and-test:
+    name: Flutter Analyze & Test (含 QuickJS-NG)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native test dependencies (SQLite & CMake)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev cmake ninja-build
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Build QuickJS-NG native test library
+        run: |
+          QJS_DIR=$(find "$HOME/.pub-cache" -maxdepth 4 -type d -name "quickjs_engine-*" | head -n 1)
+          echo "Using QuickJS package dir: $QJS_DIR"
+          cmake -S "$QJS_DIR/native" -B /tmp/qjs_build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/qjs_build --parallel
+          echo "LIBQUICKJSC_TEST_PATH=/tmp/qjs_build/libquickjs_c_bridge_plugin.so" >> "$GITHUB_ENV"
+
+      - name: Run Flutter Analyze
+        run: flutter analyze
+
+      - name: Run All Unit & Widget Regression Tests
+        run: flutter test

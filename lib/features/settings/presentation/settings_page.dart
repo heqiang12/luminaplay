@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,6 +6,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/providers/storage_providers.dart';
 import '../../../core/storage/app_settings.dart';
+import '../../catalog/providers/catalog_providers.dart';
+import '../data/app_update_service.dart';
+import '../providers/update_providers.dart';
 
 /// 设置中心：TMDB 反代与元数据配置、热更新与播放偏好、跨端数据快照备份恢复
 class SettingsPage extends ConsumerStatefulWidget {
@@ -19,7 +23,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   final _tmdbApiBaseCtrl = TextEditingController();
   final _tmdbImgBaseCtrl = TextEditingController();
   final _bgmBaseCtrl = TextEditingController();
+  final _updateMirrorCtrl = TextEditingController();
   bool _initialized = false;
+  bool _checkingAppUpdate = false;
 
   @override
   void dispose() {
@@ -27,6 +33,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _tmdbApiBaseCtrl.dispose();
     _tmdbImgBaseCtrl.dispose();
     _bgmBaseCtrl.dispose();
+    _updateMirrorCtrl.dispose();
     super.dispose();
   }
 
@@ -37,6 +44,56 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _tmdbApiBaseCtrl.text = settings.tmdbApiBase;
     _tmdbImgBaseCtrl.text = settings.tmdbImageBase;
     _bgmBaseCtrl.text = settings.bangumiApiBase;
+    _updateMirrorCtrl.text = settings.updateMirrorPrefix;
+  }
+
+  Future<void> _saveUpdateMirror(AppSettings current) async {
+    await ref.read(appSettingsProvider.notifier).updateSettings(
+          current.copyWith(updateMirrorPrefix: _updateMirrorCtrl.text.trim()),
+        );
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('更新下载加速镜像已保存')),
+      );
+    }
+  }
+
+  Future<void> _checkAppUpdate(AppSettings settings) async {
+    setState(() => _checkingAppUpdate = true);
+    try {
+      final info = await ref
+          .read(appUpdateServiceProvider)
+          .checkForUpdate(dio: ref.read(dioProvider))
+          .timeout(const Duration(seconds: 15));
+      ref.read(availableAppUpdateProvider.notifier).setRelease(info.hasUpdate ? info : null);
+      if (!mounted) return;
+      setState(() => _checkingAppUpdate = false);
+      if (!info.hasUpdate) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('当前已是最新版本（v${info.currentVersion}）')),
+        );
+        return;
+      }
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: true,
+        builder: (_) => _AppUpdateDialog(
+          release: info,
+          mirrorPrefix: _updateMirrorCtrl.text.trim().isNotEmpty
+              ? _updateMirrorCtrl.text.trim()
+              : settings.updateMirrorPrefix,
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() => _checkingAppUpdate = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('检查更新失败：$e')),
+        );
+      }
+    } finally {
+      if (mounted && _checkingAppUpdate) setState(() => _checkingAppUpdate = false);
+    }
   }
 
   Future<void> _saveMetadataConfig(AppSettings current) async {
@@ -111,6 +168,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   @override
   Widget build(BuildContext context) {
     final settingsAsync = ref.watch(appSettingsProvider);
+    final availableUpdate = ref.watch(availableAppUpdateProvider);
 
     return Scaffold(
       appBar: AppBar(title: const Text('设置中心')),
@@ -295,13 +353,97 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
               const SizedBox(height: 14),
 
-              // 4. 关于信息
-              const Card(
-                child: ListTile(
-                  leading: Icon(Icons.info_outline_rounded),
-                  title: Text('${AppConstants.appDisplayName} v${AppConstants.appVersion}'),
-                  subtitle: Text(
-                    '插件引擎 API Level ${AppConstants.currentPluginApiLevel} · Windows + Android 跨平台开源架构',
+              // 4. 客户端版本与一键自动升级（GitHub Releases）
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          const Icon(Icons.system_update_rounded),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  '${AppConstants.appDisplayName} v${AppConstants.appVersion}',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium
+                                      ?.copyWith(fontWeight: FontWeight.w700),
+                                ),
+                                Text(
+                                  availableUpdate != null && availableUpdate.hasUpdate
+                                      ? '发现新版本 ${availableUpdate.tagName}，支持 Windows 自动覆盖重启 / Android 一键安装'
+                                      : '插件引擎 API Level ${AppConstants.currentPluginApiLevel} · GitHub Releases 自动升级',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('启动时自动检查客户端新版本'),
+                        value: settings.autoCheckAppUpdate,
+                        onChanged: (v) {
+                          ref
+                              .read(appSettingsProvider.notifier)
+                              .updateSettings(settings.copyWith(autoCheckAppUpdate: v));
+                        },
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: TextField(
+                              controller: _updateMirrorCtrl,
+                              decoration: const InputDecoration(
+                                labelText: '安装包下载加速镜像前缀（可选）',
+                                hintText: '例如 https://gh-proxy.org/',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton(
+                            onPressed: () => _saveUpdateMirror(settings),
+                            child: const Text('保存'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        children: <Widget>[
+                          FilledButton.icon(
+                            key: const Key('check_app_update_button'),
+                            onPressed: _checkingAppUpdate
+                                ? null
+                                : () => _checkAppUpdate(settings),
+                            icon: _checkingAppUpdate
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.cloud_download_outlined),
+                            label: Text(
+                              _checkingAppUpdate
+                                  ? '正在检查...'
+                                  : (availableUpdate != null && availableUpdate.hasUpdate
+                                      ? '立即升级 ${availableUpdate.tagName}'
+                                      : '检查客户端更新'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -351,6 +493,193 @@ class _BackupImportDialogState extends State<_BackupImportDialog> {
         FilledButton(
           onPressed: () => Navigator.of(context).pop(_ctrl.text),
           child: const Text('开始合并'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 客户端一键下载与安装更新弹窗（实时进度条 + 取消下载 + 自动拉起系统安装/覆盖重启）
+class _AppUpdateDialog extends ConsumerStatefulWidget {
+  const _AppUpdateDialog({
+    required this.release,
+    required this.mirrorPrefix,
+  });
+
+  final AppReleaseInfo release;
+  final String mirrorPrefix;
+
+  @override
+  ConsumerState<_AppUpdateDialog> createState() => _AppUpdateDialogState();
+}
+
+class _AppUpdateDialogState extends ConsumerState<_AppUpdateDialog> {
+  bool _downloading = false;
+  bool _installing = false;
+  int _received = 0;
+  int _total = 0;
+  String? _statusMessage;
+  String? _error;
+  CancelToken? _cancelToken;
+
+  @override
+  void dispose() {
+    _cancelToken?.cancel('dialog_closed');
+    super.dispose();
+  }
+
+  Future<void> _startDownloadAndInstall() async {
+    final asset = widget.release.matchedAsset;
+    if (asset == null) {
+      setState(() => _error = '当前 Release 中未找到适配本设备平台的安装包，请前往 GitHub Releases 手动下载。');
+      return;
+    }
+
+    final token = CancelToken();
+    setState(() {
+      _downloading = true;
+      _installing = false;
+      _received = 0;
+      _total = asset.sizeBytes;
+      _error = null;
+      _statusMessage = '正在下载 ${asset.name}...';
+      _cancelToken = token;
+    });
+
+    try {
+      final service = ref.read(appUpdateServiceProvider);
+      final file = await service.downloadAsset(
+        dio: ref.read(dioProvider),
+        asset: asset,
+        mirrorPrefix: widget.mirrorPrefix,
+        cancelToken: token,
+        onProgress: (received, total) {
+          if (!mounted) return;
+          setState(() {
+            _received = received;
+            if (total > 0) _total = total;
+          });
+        },
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _installing = true;
+        _statusMessage = '下载完成，正在准备安装...';
+      });
+
+      final installMsg = await service.installDownloadedPackage(file);
+      if (!mounted) return;
+      setState(() {
+        _installing = false;
+        _statusMessage = installMsg;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      if (e is DioException && CancelToken.isCancel(e)) {
+        setState(() {
+          _downloading = false;
+          _installing = false;
+          _statusMessage = '已取消下载';
+        });
+      } else {
+        setState(() {
+          _downloading = false;
+          _installing = false;
+          _error = '$e';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final release = widget.release;
+    final asset = release.matchedAsset;
+    final ratio = (_total > 0) ? (_received / _total).clamp(0.0, 1.0) : null;
+    final receivedMb = (_received / (1024 * 1024)).toStringAsFixed(1);
+    final totalMb = _total > 0 ? (_total / (1024 * 1024)).toStringAsFixed(1) : '?';
+
+    return AlertDialog(
+      title: Text('发现新版本 ${release.tagName}'),
+      content: SizedBox(
+        width: 500,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                '当前版本：v${release.currentVersion} → 最新版本：v${release.version}',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              if (asset != null) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  '适配安装包：${asset.name}（${asset.formattedSize}）',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              if (release.releaseNotes.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    release.releaseNotes,
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                ),
+              ],
+              if (_downloading || _installing) ...<Widget>[
+                const SizedBox(height: 14),
+                LinearProgressIndicator(value: _installing ? null : ratio),
+                const SizedBox(height: 6),
+                Text(
+                  _installing
+                      ? (_statusMessage ?? '正在启动安装...')
+                      : '已下载 $receivedMb MB / $totalMb MB'
+                          '${ratio != null ? ' (${(ratio * 100).toStringAsFixed(0)}%)' : ''}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ] else if (_statusMessage != null) ...<Widget>[
+                const SizedBox(height: 12),
+                Text(
+                  _statusMessage!,
+                  style: const TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.w600),
+                ),
+              ],
+              if (_error != null) ...<Widget>[
+                const SizedBox(height: 10),
+                Text(
+                  '更新失败：$_error',
+                  style: const TextStyle(color: Colors.redAccent),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () {
+            _cancelToken?.cancel('user_cancelled');
+            Navigator.of(context).pop();
+          },
+          child: Text(_downloading ? '取消下载' : '稍后'),
+        ),
+        FilledButton.icon(
+          key: const Key('confirm_download_update_button'),
+          onPressed: (_downloading || _installing || asset == null)
+              ? null
+              : _startDownloadAndInstall,
+          icon: const Icon(Icons.download_rounded, size: 18),
+          label: Text(_downloading ? '下载中...' : (_installing ? '安装中...' : '立即下载并升级')),
         ),
       ],
     );

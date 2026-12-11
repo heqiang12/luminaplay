@@ -5,7 +5,20 @@ class AppConstants {
   static const String appName = '星幕';
   static const String appEnglishName = 'LuminaPlay';
   static const String appDisplayName = '星幕 · LuminaPlay';
-  static const String appVersion = '1.0.0';
+
+  /// 当前客户端版本号（CI 打包时可通过 `--dart-define=APP_VERSION=x.y.z` 自动注入）
+  static const String appVersion = String.fromEnvironment(
+    'APP_VERSION',
+    defaultValue: '1.0.0',
+  );
+
+  /// 官方 GitHub 仓库与最新 Release 检测地址（供 App 内置自动升级使用）
+  static const String githubRepoOwner = 'heqiang12';
+  static const String githubRepoName = 'luminaplay';
+  static const String githubReleaseApiUrl =
+      'https://api.github.com/repos/$githubRepoOwner/$githubRepoName/releases/latest';
+  static const String githubReleasesPageUrl =
+      'https://github.com/$githubRepoOwner/$githubRepoName/releases';
 
   /// 当前客户端支持的最高插件引擎 API 版本
   static const int currentPluginApiLevel = 1;
