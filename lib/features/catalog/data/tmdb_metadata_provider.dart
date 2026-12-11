@@ -36,6 +36,31 @@ class TmdbMetadataProvider implements MetadataProvider {
       );
     }
 
+    // 「全部」品类下若用户选了国家/类型/年份/非默认排序，并发查询电影与剧集并交错合并，确保筛选真实生效
+    if (filter.category == MediaCategory.all && filter.hasSubFilters) {
+      final results = await Future.wait(<Future<CatalogPageResult>>[
+        _discoverSingleEndpoint(filter.copyWith(category: MediaCategory.movie)),
+        _discoverSingleEndpoint(filter.copyWith(category: MediaCategory.tv)),
+      ]);
+      final movies = results[0].items;
+      final tvs = results[1].items;
+      final interleaved = <MediaItem>[];
+      final maxLen = movies.length > tvs.length ? movies.length : tvs.length;
+      for (var i = 0; i < maxLen; i++) {
+        if (i < movies.length) interleaved.add(movies[i]);
+        if (i < tvs.length) interleaved.add(tvs[i]);
+      }
+      return CatalogPageResult(
+        items: interleaved,
+        page: filter.page,
+        hasMore: results[0].hasMore || results[1].hasMore,
+      );
+    }
+
+    return _discoverSingleEndpoint(filter);
+  }
+
+  Future<CatalogPageResult> _discoverSingleEndpoint(CatalogFilter filter) async {
     final query = <String, dynamic>{
       'api_key': _apiKey,
       'language': 'zh-CN',
@@ -54,32 +79,55 @@ class TmdbMetadataProvider implements MetadataProvider {
         if (filter.sortBy == CatalogSortBy.topRated) {
           query['vote_count.gte'] = 200;
         }
-        if (filter.year.isNotEmpty) {
-          query['primary_release_year'] = filter.year;
+        _applyYearFilter(query, filter.year, isMovie: true);
+        if (filter.region != CatalogRegion.all) {
+          query['with_origin_country'] = filter.region.code;
+        }
+        if (filter.genre != CatalogGenre.all && filter.genre.movieId.isNotEmpty) {
+          query['with_genres'] = filter.genre.movieId;
         }
       case MediaCategory.tv:
         endpoint = '/discover/tv';
         query['sort_by'] = _mapTvSort(filter.sortBy);
-        query['without_genres'] = '16,10764,10767';
+        if (filter.genre != CatalogGenre.animation) {
+          query['without_genres'] = '16,10764,10767';
+        }
         if (filter.sortBy == CatalogSortBy.topRated) {
           query['vote_count.gte'] = 100;
         }
-        if (filter.year.isNotEmpty) {
-          query['first_air_date_year'] = filter.year;
+        _applyYearFilter(query, filter.year, isMovie: false);
+        if (filter.region != CatalogRegion.all) {
+          query['with_origin_country'] = filter.region.code;
+        }
+        if (filter.genre != CatalogGenre.all && filter.genre.tvId.isNotEmpty) {
+          query['with_genres'] = filter.genre.tvId;
         }
       case MediaCategory.anime:
         endpoint = '/discover/tv';
         query['sort_by'] = _mapTvSort(filter.sortBy);
-        query['with_genres'] = '16';
-        if (filter.year.isNotEmpty) {
-          query['first_air_date_year'] = filter.year;
+        final extraTvGenre = filter.genre != CatalogGenre.all &&
+                filter.genre != CatalogGenre.animation &&
+                filter.genre.tvId.isNotEmpty
+            ? ',${filter.genre.tvId}'
+            : '';
+        query['with_genres'] = '16$extraTvGenre';
+        if (filter.sortBy == CatalogSortBy.topRated) {
+          query['vote_count.gte'] = 60;
+        }
+        _applyYearFilter(query, filter.year, isMovie: false);
+        if (filter.region != CatalogRegion.all) {
+          query['with_origin_country'] = filter.region.code;
         }
       case MediaCategory.variety:
         endpoint = '/discover/tv';
         query['sort_by'] = _mapTvSort(filter.sortBy);
-        query['with_genres'] = '10764|10767';
-        if (filter.year.isNotEmpty) {
-          query['first_air_date_year'] = filter.year;
+        query['with_genres'] = (filter.genre != CatalogGenre.all &&
+                filter.genre.tvId.isNotEmpty)
+            ? '10764,${filter.genre.tvId}'
+            : '10764|10767';
+        _applyYearFilter(query, filter.year, isMovie: false);
+        if (filter.region != CatalogRegion.all) {
+          query['with_origin_country'] = filter.region.code;
         }
     }
 
@@ -108,6 +156,24 @@ class TmdbMetadataProvider implements MetadataProvider {
       page: filter.page,
       hasMore: filter.page < totalPages,
     );
+  }
+
+  void _applyYearFilter(
+    Map<String, dynamic> query,
+    String year, {
+    required bool isMovie,
+  }) {
+    final trimmed = year.trim();
+    if (trimmed.isEmpty) return;
+    final datePrefix = isMovie ? 'primary_release_date' : 'first_air_date';
+    if (trimmed == '2010s') {
+      query['$datePrefix.gte'] = '2010-01-01';
+      query['$datePrefix.lte'] = '2019-12-31';
+    } else if (trimmed == 'classic') {
+      query['$datePrefix.lte'] = '2009-12-31';
+    } else {
+      query[isMovie ? 'primary_release_year' : 'first_air_date_year'] = trimmed;
+    }
   }
 
   @override

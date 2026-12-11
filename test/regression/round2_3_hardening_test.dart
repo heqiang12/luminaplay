@@ -787,6 +787,83 @@ void main() {
       expect(groups.first.providerName, '暴风资源');
       expect(groups.first.matches.length, 2);
     });
+
+    test('TmdbMetadataProvider 正确传递国家地区、喜剧等题材类型、年代范围及全品类双接口合并', () async {
+      final capturedRequests = <Uri>[];
+      final mockServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => mockServer.close(force: true));
+      final mockBase = 'http://127.0.0.1:${mockServer.port}';
+
+      mockServer.listen((HttpRequest req) async {
+        capturedRequests.add(req.uri);
+        req.response.headers.contentType = ContentType.json;
+        if (req.uri.path == '/discover/movie') {
+          req.response.write(
+            jsonEncode(<String, dynamic>{
+              'page': 1,
+              'total_pages': 3,
+              'results': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'id': 101,
+                  'title': '夏洛特烦恼',
+                  'release_date': '2015-09-30',
+                  'vote_average': 7.8,
+                },
+              ],
+            }),
+          );
+        } else {
+          req.response.write(
+            jsonEncode(<String, dynamic>{
+              'page': 1,
+              'total_pages': 2,
+              'results': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'id': 202,
+                  'name': '武林外传',
+                  'first_air_date': '2006-01-02',
+                  'vote_average': 9.5,
+                },
+              ],
+            }),
+          );
+        }
+        await req.response.close();
+      });
+
+      final provider = TmdbMetadataProvider(
+        dio: DioFactory.create(),
+        apiKey: 'demo_key',
+        apiBase: mockBase,
+        imageBase: '$mockBase/img',
+        backdropBase: '$mockBase/bg',
+      );
+
+      // 1. 「全部」品类下选中国大陆 + 喜剧 + 2010年代 -> 并发查询电影与剧集并交错合并
+      final res = await provider.discover(
+        const CatalogFilter(
+          category: MediaCategory.all,
+          region: CatalogRegion.cn,
+          genre: CatalogGenre.comedy,
+          year: '2010s',
+        ),
+      );
+      expect(res.items.length, 2);
+      expect(res.items.map((e) => e.title), containsAll(<String>['夏洛特烦恼', '武林外传']));
+      expect(capturedRequests.length, 2);
+
+      final movieReq = capturedRequests.firstWhere((u) => u.path == '/discover/movie');
+      expect(movieReq.queryParameters['with_origin_country'], 'CN');
+      expect(movieReq.queryParameters['with_genres'], '35');
+      expect(movieReq.queryParameters['primary_release_date.gte'], '2010-01-01');
+      expect(movieReq.queryParameters['primary_release_date.lte'], '2019-12-31');
+
+      final tvReq = capturedRequests.firstWhere((u) => u.path == '/discover/tv');
+      expect(tvReq.queryParameters['with_origin_country'], 'CN');
+      expect(tvReq.queryParameters['with_genres'], '35');
+      expect(tvReq.queryParameters['first_air_date.gte'], '2010-01-01');
+      expect(tvReq.queryParameters['first_air_date.lte'], '2019-12-31');
+    });
   });
 }
 

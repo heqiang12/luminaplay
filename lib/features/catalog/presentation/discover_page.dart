@@ -13,13 +13,17 @@ import 'widgets/media_poster_card.dart';
 class DiscoverPage extends ConsumerWidget {
   const DiscoverPage({super.key});
 
-  static const List<String> _yearOptions = <String>[
-    '',
-    '2026',
-    '2025',
-    '2024',
-    '2023',
-    '2022',
+  static const List<(String code, String label)> _yearOptions = <(String, String)>[
+    ('', '全部年份'),
+    ('2026', '2026 年'),
+    ('2025', '2025 年'),
+    ('2024', '2024 年'),
+    ('2023', '2023 年'),
+    ('2022', '2022 年'),
+    ('2021', '2021 年'),
+    ('2020', '2020 年'),
+    ('2010s', '2010 年代'),
+    ('classic', '2010 前经典'),
   ];
 
   @override
@@ -73,32 +77,72 @@ class DiscoverPage extends ConsumerWidget {
               error: (_, _) => const SliverToBoxAdapter(child: SizedBox.shrink()),
             ),
 
-            // 2. 品类 / 排序 / 年份筛选条
+            // 2. 多维筛选面板（品类 / 国家地区 / 题材类型 / 排序与年代）
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: MediaCategory.values.map((cat) {
-                          final selected = filter.category == cat;
-                          return Padding(
-                            padding: const EdgeInsets.only(right: 8),
-                            child: ChoiceChip(
-                              label: Text(cat.label),
-                              selected: selected,
-                              onSelected: (_) {
-                                ref.read(discoverFilterProvider.notifier).setCategory(cat);
-                              },
+                    // 第 1 行：品类大类 + 一键重置筛选
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: MediaCategory.values.map((cat) {
+                                final selected = filter.category == cat;
+                                return Padding(
+                                  padding: const EdgeInsets.only(right: 8),
+                                  child: ChoiceChip(
+                                    label: Text(cat.label),
+                                    selected: selected,
+                                    onSelected: (_) {
+                                      ref.read(discoverFilterProvider.notifier).setCategory(cat);
+                                    },
+                                  ),
+                                );
+                              }).toList(),
                             ),
-                          );
-                        }).toList(),
-                      ),
+                          ),
+                        ),
+                        if (filter.hasSubFilters)
+                          TextButton.icon(
+                            key: const Key('discover_reset_filters_button'),
+                            onPressed: () {
+                              ref.read(discoverFilterProvider.notifier).resetSubFilters();
+                            },
+                            icon: const Icon(Icons.restart_alt_rounded, size: 17),
+                            label: const Text('重置'),
+                          ),
+                      ],
                     ),
                     const SizedBox(height: 8),
+
+                    // 第 2 行：国家 / 地区横向筛选条
+                    _DiscoverChipRow<CatalogRegion>(
+                      rowKey: const Key('discover_region_strip'),
+                      title: '地区',
+                      items: CatalogRegion.values,
+                      selectedItem: filter.region,
+                      labelOf: (r) => r.label,
+                      onSelect: (r) => ref.read(discoverFilterProvider.notifier).setRegion(r),
+                    ),
+                    const SizedBox(height: 6),
+
+                    // 第 3 行：题材 / 类型横向筛选条
+                    _DiscoverChipRow<CatalogGenre>(
+                      rowKey: const Key('discover_genre_strip'),
+                      title: '类型',
+                      items: CatalogGenre.values,
+                      selectedItem: filter.genre,
+                      labelOf: (g) => g.label,
+                      onSelect: (g) => ref.read(discoverFilterProvider.notifier).setGenre(g),
+                    ),
+                    const SizedBox(height: 8),
+
+                    // 第 4 行：排序 + 年份/年代下拉
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
@@ -106,6 +150,7 @@ class DiscoverPage extends ConsumerWidget {
                       children: <Widget>[
                         ...CatalogSortBy.values.map((sort) {
                           return FilterChip(
+                            visualDensity: VisualDensity.compact,
                             label: Text(sort.label),
                             selected: filter.sortBy == sort,
                             onSelected: (_) {
@@ -115,19 +160,21 @@ class DiscoverPage extends ConsumerWidget {
                         }),
                         DropdownButtonHideUnderline(
                           child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
                             decoration: BoxDecoration(
                               color: Theme.of(context).colorScheme.surfaceContainerHighest,
                               borderRadius: BorderRadius.circular(10),
                             ),
                             child: DropdownButton<String>(
-                              value: _yearOptions.contains(filter.year) ? filter.year : '',
+                              value: _yearOptions.any((e) => e.$1 == filter.year)
+                                  ? filter.year
+                                  : '',
                               isDense: true,
                               items: _yearOptions
                                   .map(
-                                    (y) => DropdownMenuItem<String>(
-                                      value: y,
-                                      child: Text(y.isEmpty ? '全部年份' : '$y 年'),
+                                    (opt) => DropdownMenuItem<String>(
+                                      value: opt.$1,
+                                      child: Text(opt.$2),
                                     ),
                                   )
                                   .toList(),
@@ -394,6 +441,69 @@ class _ContinueWatchingStrip extends StatelessWidget {
                       ),
                     ),
                   ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 紧凑单行横向筛选胶囊条（用于地区与题材类型筛选，不占纵向空间）
+class _DiscoverChipRow<T> extends StatelessWidget {
+  const _DiscoverChipRow({
+    required this.rowKey,
+    required this.title,
+    required this.items,
+    required this.selectedItem,
+    required this.labelOf,
+    required this.onSelect,
+  });
+
+  final Key rowKey;
+  final String title;
+  final List<T> items;
+  final T selectedItem;
+  final String Function(T) labelOf;
+  final ValueChanged<T> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 36,
+      child: Row(
+        children: <Widget>[
+          SizedBox(
+            width: 36,
+            child: Text(
+              title,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ),
+          Expanded(
+            child: ListView.separated(
+              key: rowKey,
+              scrollDirection: Axis.horizontal,
+              itemCount: items.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 6),
+              itemBuilder: (context, index) {
+                final item = items[index];
+                final selected = item == selectedItem;
+                return ChoiceChip(
+                  visualDensity: VisualDensity.compact,
+                  showCheckmark: false,
+                  label: Text(
+                    labelOf(item),
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                  selected: selected,
+                  onSelected: (_) => onSelect(item),
                 );
               },
             ),

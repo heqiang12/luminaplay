@@ -52,6 +52,18 @@ class DiscoverFilterNotifier extends Notifier<CatalogFilter> {
   void setYear(String year) {
     state = state.copyWith(year: year, page: 1);
   }
+
+  void setRegion(CatalogRegion region) {
+    state = state.copyWith(region: region, page: 1);
+  }
+
+  void setGenre(CatalogGenre genre) {
+    state = state.copyWith(genre: genre, page: 1);
+  }
+
+  void resetSubFilters() {
+    state = CatalogFilter(category: state.category);
+  }
 }
 
 final discoverFilterProvider = NotifierProvider<DiscoverFilterNotifier, CatalogFilter>(

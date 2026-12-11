@@ -18,7 +18,9 @@ class AggregatedCatalogRepository {
     if (tmdbProvider.isConfigured) {
       try {
         final tmdbResult = await tmdbProvider.discover(filter);
-        if (filter.category == MediaCategory.anime && filter.page == 1) {
+        if (filter.category == MediaCategory.anime &&
+            filter.page == 1 &&
+            !filter.hasSubFilters) {
           try {
             final bgmResult = await bangumiProvider.discover(filter);
             final merged = _mergeUniqueByTitle(tmdbResult.items, bgmResult.items);
