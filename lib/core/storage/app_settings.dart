@@ -6,6 +6,7 @@ import 'app_database.dart';
 /// 应用配置强类型实体
 class AppSettings {
   const AppSettings({
+    this.metadataSource = 'auto',
     this.tmdbApiKey = '',
     this.tmdbApiBase = AppConstants.defaultTmdbApiBase,
     this.tmdbImageBase = AppConstants.defaultTmdbImageBase,
@@ -19,6 +20,8 @@ class AppSettings {
     this.darkMode = true,
   });
 
+  /// 发现页影视榜单来源偏好：'auto'（智能回退）| 'douban'（国内直连豆瓣）| 'tmdb'（优先 TMDB）
+  final String metadataSource;
   final String tmdbApiKey;
   final String tmdbApiBase;
   final String tmdbImageBase;
@@ -34,6 +37,7 @@ class AppSettings {
   bool get hasTmdbApiKey => tmdbApiKey.trim().isNotEmpty;
 
   AppSettings copyWith({
+    String? metadataSource,
     String? tmdbApiKey,
     String? tmdbApiBase,
     String? tmdbImageBase,
@@ -47,6 +51,7 @@ class AppSettings {
     bool? darkMode,
   }) {
     return AppSettings(
+      metadataSource: metadataSource ?? this.metadataSource,
       tmdbApiKey: tmdbApiKey ?? this.tmdbApiKey,
       tmdbApiBase: tmdbApiBase ?? this.tmdbApiBase,
       tmdbImageBase: tmdbImageBase ?? this.tmdbImageBase,
@@ -80,6 +85,7 @@ class SettingsRepository {
     }
 
     return AppSettings(
+      metadataSource: nonEmpty('metadata_source', 'auto'),
       tmdbApiKey: map['tmdb_api_key'] ?? '',
       tmdbApiBase: nonEmpty('tmdb_api_base', AppConstants.defaultTmdbApiBase),
       tmdbImageBase: nonEmpty('tmdb_image_base', AppConstants.defaultTmdbImageBase),
@@ -96,6 +102,9 @@ class SettingsRepository {
 
   Future<void> save(AppSettings settings) async {
     final entries = <String, String>{
+      'metadata_source': settings.metadataSource.trim().isEmpty
+          ? 'auto'
+          : settings.metadataSource.trim(),
       'tmdb_api_key': settings.tmdbApiKey.trim(),
       'tmdb_api_base': settings.tmdbApiBase.trim(),
       'tmdb_image_base': settings.tmdbImageBase.trim(),

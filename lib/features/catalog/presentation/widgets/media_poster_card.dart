@@ -2,6 +2,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../core/models/media_models.dart';
+import '../../../../core/network/image_headers.dart';
 
 /// 通用影视海报卡片（兼顾桌面悬停交互与移动端触控，内置离线/空海报兜底）
 class MediaPosterCard extends StatefulWidget {
@@ -156,6 +157,7 @@ class _PosterImage extends StatelessWidget {
     }
     return CachedNetworkImage(
       imageUrl: url,
+      httpHeaders: ImageHeaders.forUrl(url),
       fit: BoxFit.cover,
       placeholder: (context, _) => _buildPlaceholder(context),
       errorWidget: (context, _, _) => _buildPlaceholder(context),

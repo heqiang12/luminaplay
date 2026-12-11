@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/media_models.dart';
+import '../../../core/network/image_headers.dart';
 import '../../../core/providers/storage_providers.dart';
 import '../../../core/utils/formatters.dart';
 import '../../catalog/providers/catalog_providers.dart';
@@ -501,6 +502,7 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
                               child: _media.posterUrl.isNotEmpty
                                   ? CachedNetworkImage(
                                       imageUrl: _media.posterUrl,
+                                      httpHeaders: ImageHeaders.forUrl(_media.posterUrl),
                                       fit: BoxFit.cover,
                                       errorWidget: (_, _, _) => _defaultPoster(),
                                     )

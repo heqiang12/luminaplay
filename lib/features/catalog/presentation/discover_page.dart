@@ -8,6 +8,7 @@ import '../../../core/utils/formatters.dart';
 import '../../detail/presentation/media_detail_page.dart';
 import '../../plugins/domain/media_provider.dart';
 import '../../plugins/providers/plugin_providers.dart';
+import '../data/aggregated_catalog_repository.dart';
 import '../data/metadata_provider.dart';
 import '../data/source_browser_service.dart';
 import '../providers/catalog_providers.dart';
@@ -279,11 +280,27 @@ class DiscoverPage extends ConsumerWidget {
                         children: <Widget>[
                           const Icon(Icons.cloud_off_rounded, size: 48),
                           const SizedBox(height: 12),
-                          Text('元数据加载异常：$err', textAlign: TextAlign.center),
+                          Text(
+                            '元数据加载失败：${AggregatedCatalogRepository.formatNetworkError(err)}',
+                            textAlign: TextAlign.center,
+                          ),
                           const SizedBox(height: 12),
-                          FilledButton.tonal(
-                            onPressed: () => ref.invalidate(discoverFeedProvider),
-                            child: const Text('重试'),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 8,
+                            alignment: WrapAlignment.center,
+                            children: <Widget>[
+                              FilledButton.tonal(
+                                onPressed: () => ref.invalidate(discoverFeedProvider),
+                                child: const Text('重试'),
+                              ),
+                              OutlinedButton(
+                                onPressed: () => ref
+                                    .read(discoverModeProvider.notifier)
+                                    .setMode(DiscoverMode.sources),
+                                child: const Text('切到片源直览'),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -346,9 +363,22 @@ class DiscoverPage extends ConsumerWidget {
                             const SizedBox(height: 10),
                             const Text('当前筛选暂无条目'),
                             const SizedBox(height: 12),
-                            FilledButton.tonal(
-                              onPressed: () => context.go('/search'),
-                              child: const Text('去聚合搜索找片'),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.center,
+                              children: <Widget>[
+                                FilledButton.tonal(
+                                  onPressed: () => ref
+                                      .read(discoverModeProvider.notifier)
+                                      .setMode(DiscoverMode.sources),
+                                  child: const Text('切到片源直览'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () => context.go('/search'),
+                                  child: const Text('去聚合搜索找片'),
+                                ),
+                              ],
                             ),
                           ],
                         ),

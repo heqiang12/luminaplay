@@ -7,6 +7,7 @@ import '../../../core/providers/storage_providers.dart';
 import '../../../core/storage/app_settings.dart';
 import '../data/aggregated_catalog_repository.dart';
 import '../data/bangumi_metadata_provider.dart';
+import '../data/douban_metadata_provider.dart';
 import '../data/metadata_provider.dart';
 import '../data/tmdb_metadata_provider.dart';
 
@@ -29,10 +30,13 @@ final catalogRepositoryProvider = Provider<AggregatedCatalogRepository>((ref) {
     dio: dio,
     apiBase: settings.bangumiApiBase,
   );
+  final douban = DoubanMetadataProvider(dio: dio);
 
   return AggregatedCatalogRepository(
     tmdbProvider: tmdb,
     bangumiProvider: bangumi,
+    doubanProvider: douban,
+    metadataSource: settings.metadataSource,
   );
 });
 

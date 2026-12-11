@@ -188,7 +188,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
                       Text(
-                        '元数据中心（TMDB + Bangumi）',
+                        '元数据中心（豆瓣直连 + TMDB + Bangumi）',
                         style: Theme.of(context)
                             .textTheme
                             .titleMedium
@@ -196,15 +196,48 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '填写免费的 TMDB v3 API Key 解锁全品类电影/剧集/综艺榜单；如国内直连缓慢，可直接填写自定义反代域名。',
+                        '默认支持国内免代理直连豆瓣全品类影视榜单；配置 TMDB Key 后可在「智能 / 豆瓣直连 / TMDB」间自由切换，TMDB 超时时自动回退豆瓣。',
                         style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        child: SegmentedButton<String>(
+                          key: const Key('metadata_source_selector'),
+                          segments: const <ButtonSegment<String>>[
+                            ButtonSegment<String>(
+                              value: 'auto',
+                              label: Text('智能回退'),
+                            ),
+                            ButtonSegment<String>(
+                              value: 'douban',
+                              label: Text('豆瓣直连'),
+                            ),
+                            ButtonSegment<String>(
+                              value: 'tmdb',
+                              label: Text('TMDB 优先'),
+                            ),
+                          ],
+                          selected: <String>{
+                            const <String>{'auto', 'douban', 'tmdb'}
+                                    .contains(settings.metadataSource)
+                                ? settings.metadataSource
+                                : 'auto',
+                          },
+                          onSelectionChanged: (sel) {
+                            if (sel.isEmpty) return;
+                            ref
+                                .read(appSettingsProvider.notifier)
+                                .updateSettings(settings.copyWith(metadataSource: sel.first));
+                          },
+                        ),
                       ),
                       const SizedBox(height: 12),
                       TextField(
                         controller: _tmdbKeyCtrl,
                         decoration: const InputDecoration(
-                          labelText: 'TMDB API Key (v3)',
-                          hintText: '留空时将免 Key 使用 Bangumi 放送表',
+                          labelText: 'TMDB API Key (v3，可选)',
+                          hintText: '留空时自动使用国内免代理豆瓣影视榜单',
                         ),
                       ),
                       const SizedBox(height: 10),

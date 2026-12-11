@@ -270,7 +270,9 @@ var rule = {
     });
 
     test('PluginHealthChecker 准确识别可用源与失效源并按健康度和延迟排序', () async {
+      final previousOverrides = HttpOverrides.current;
       HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = previousOverrides);
       final dio = DioFactory.create();
       const checker = PluginHealthChecker();
 
