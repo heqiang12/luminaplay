@@ -230,9 +230,9 @@ void main() {
 
       // 主按钮准确展示历史续播来源、集数与 02:05 进度
       expect(find.textContaining('继续观看 · 高速影视源 第02集 (02:05)'), findsOneWidget);
-      // 同时展示网盘源与在线源
-      expect(find.text('[网盘] 我的夸克AList'), findsOneWidget);
-      expect(find.text('[在线源] 高速影视源'), findsOneWidget);
+      // 同时展示网盘源与在线源（简洁紧凑胶囊文案）
+      expect(find.text('网盘 · 我的夸克AList'), findsOneWidget);
+      expect(find.text('高速影视源'), findsOneWidget);
     });
 
     testWidgets('LibraryPage 完整展示观看历史与 AList/WebDAV 网盘挂载兼容页', (tester) async {

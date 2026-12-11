@@ -17,6 +17,7 @@ import 'package:luminaplay/features/catalog/data/metadata_provider.dart';
 import 'package:luminaplay/features/catalog/data/tmdb_metadata_provider.dart';
 import 'package:luminaplay/features/catalog/presentation/discover_page.dart';
 import 'package:luminaplay/features/catalog/providers/catalog_providers.dart';
+import 'package:luminaplay/features/detail/domain/match_relevance_filter.dart';
 import 'package:luminaplay/features/detail/presentation/media_detail_page.dart';
 import 'package:luminaplay/features/history/data/history_repository.dart';
 import 'package:luminaplay/features/history/presentation/library_page.dart';
@@ -721,6 +722,70 @@ void main() {
         subs.first.indexUrl,
         'https://raw.githubusercontent.com/DemoOwner/KazumiLike/main/index.json',
       );
+    });
+
+    test('MatchRelevanceFilter 自动剔除 CSS/JS/导航栏噪声并将无关首页推荐归入弱匹配折叠', () {
+      const raw = <ProviderMediaMatch>[
+        ProviderMediaMatch(
+          providerId: 'p1',
+          providerName: '暴风资源',
+          providerKind: ProviderKind.plugin,
+          itemId: '1',
+          title: '现在就出发 第四季',
+        ),
+        ProviderMediaMatch(
+          providerId: 'p1',
+          providerName: '暴风资源',
+          providerKind: ProviderKind.plugin,
+          itemId: '2',
+          title: '现在就出发 第三季',
+        ),
+        ProviderMediaMatch(
+          providerId: 'p1',
+          providerName: '暴风资源',
+          providerKind: ProviderKind.plugin,
+          itemId: '3',
+          title: '妈妈发疯了',
+        ),
+        ProviderMediaMatch(
+          providerId: 'p2',
+          providerName: '武享吧',
+          providerKind: ProviderKind.plugin,
+          itemId: '4',
+          title: ':root { --be-hover: #0508ad; --be-bg: #606060; }',
+        ),
+        ProviderMediaMatch(
+          providerId: 'p2',
+          providerName: '武享吧',
+          providerKind: ProviderKind.plugin,
+          itemId: '5',
+          title: '!function(){var h=new Date().getHours();localStorage.getItem("beNightMode")}',
+        ),
+        ProviderMediaMatch(
+          providerId: 'p2',
+          providerName: '武享吧',
+          providerKind: ProviderKind.plugin,
+          itemId: '6',
+          title: '首页 公告 MMA 美国格斗赛 UFC格斗赛 PFL格斗赛 Bellator格斗赛 LFA格斗赛 亚洲格斗赛 ONE冠军赛 JCK战觉城 武林笼中对',
+        ),
+      ];
+
+      final res = MatchRelevanceFilter.filterAndSort(
+        rawMatches: raw,
+        query: '现在就出发 第四季',
+      );
+
+      expect(res.droppedNoiseCount, 3);
+      expect(res.relevantMatches.map((e) => e.title), <String>['现在就出发 第四季', '现在就出发 第三季']);
+      expect(res.weakMatches.map((e) => e.title), <String>['妈妈发疯了']);
+
+      final groups = MatchRelevanceFilter.groupByProvider(
+        matches: res.relevantMatches,
+        query: '现在就出发 第四季',
+      );
+      expect(groups.length, 1);
+      expect(groups.first.providerName, '暴风资源');
+      expect(groups.first.matches.length, 2);
     });
   });
 }

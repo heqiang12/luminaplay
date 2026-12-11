@@ -12,11 +12,12 @@ import '../../catalog/providers/catalog_providers.dart';
 import '../../player/domain/playback_session.dart';
 import '../../plugins/domain/media_provider.dart';
 import '../../plugins/providers/plugin_providers.dart';
+import '../domain/match_relevance_filter.dart';
 
 /// 统一影视详情页：
-/// - 并发聚合查询所有已启用播放源与网盘挂载（单源 12s 超时保护 + 网盘置顶 + 精确片名优先排序）
-/// - 支持 Bangumi 简介自动补全、改词重搜（兼容中外译名差异）
-/// - 自动读取历史记录，支持「继续观看」精准恢复与原源失效时的懒加载跨源对齐
+/// - 并发聚合查询所有已启用播放源与网盘挂载（单源 12s 超时保护 + 智能降噪 + 相关性分级）
+/// - 按播放源单行紧凑分组展示，多源不刷屏、超长标题自动截断，线路与选集首屏直达
+/// - 支持 Bangumi 简介自动补全、改词重搜、历史精准续播与跨源对齐
 class MediaDetailPage extends ConsumerStatefulWidget {
   const MediaDetailPage({super.key, required this.media});
 
@@ -32,6 +33,13 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
 
   bool _loadingSources = true;
   bool _loadingRouteDetail = false;
+
+  List<ProviderMediaMatch> _relevantMatches = const <ProviderMediaMatch>[];
+  List<ProviderMediaMatch> _weakMatches = const <ProviderMediaMatch>[];
+  int _droppedNoiseCount = 0;
+  bool _showWeakMatches = false;
+
+  /// 当前激活展示与选集的扁平匹配列表（根据 `_showWeakMatches` 动态同步）
   List<ProviderMediaMatch> _matches = const <ProviderMediaMatch>[];
   int _selectedMatchIndex = 0;
   int _selectedRouteIndex = 0;
@@ -66,7 +74,10 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
       _searchKeyword = keyword;
     }
 
-    setState(() => _loadingSources = true);
+    setState(() {
+      _loadingSources = true;
+      _showWeakMatches = false;
+    });
     final providers = ref.read(activeMediaProvidersProvider);
     final history = await ref.read(historyRepositoryProvider).getByMediaUid(_media.uid);
 
@@ -74,6 +85,9 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
       if (!mounted) return;
       setState(() {
         _loadingSources = false;
+        _relevantMatches = const <ProviderMediaMatch>[];
+        _weakMatches = const <ProviderMediaMatch>[];
+        _droppedNoiseCount = 0;
         _matches = const <ProviderMediaMatch>[];
       });
       return;
@@ -89,53 +103,36 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
     });
 
     final batches = await Future.wait(futures);
-    final merged = <ProviderMediaMatch>[];
+    final rawMerged = <ProviderMediaMatch>[];
     for (final b in batches) {
-      merged.addAll(b);
+      rawMerged.addAll(b);
     }
 
-    final normalizedQuery = keyword.toLowerCase();
-    int titleRelevance(ProviderMediaMatch m) {
-      final t = m.title.toLowerCase().trim();
-      if (t == normalizedQuery) return 0;
-      if (t.contains(normalizedQuery) || normalizedQuery.contains(t)) return 1;
-      return 2;
-    }
+    // 智能降噪（剔除 CSS/JS/导航栏误抓）+ 片名相关性分级排序 + 同源去重
+    final filtered = MatchRelevanceFilter.filterAndSort(
+      rawMatches: rawMerged,
+      query: keyword,
+      originalTitle: _media.originalTitle,
+      history: history,
+      directProviderId: _media.directProviderId,
+      directProviderItemId: _media.directProviderItemId,
+    );
 
-    // 智能排序：1. 网盘置顶；2. 上次观看的源+精确条目；3. 片名完全匹配优先
-    merged.sort((a, b) {
-      final aCloud = a.providerKind == ProviderKind.cloudDrive ? 0 : 1;
-      final bCloud = b.providerKind == ProviderKind.cloudDrive ? 0 : 1;
-      if (aCloud != bCloud) return aCloud.compareTo(bCloud);
-
-      if (history != null) {
-        final aExactHist =
-            (a.providerId == history.providerId && a.itemId == history.providerItemId) ? 0 : 1;
-        final bExactHist =
-            (b.providerId == history.providerId && b.itemId == history.providerItemId) ? 0 : 1;
-        if (aExactHist != bExactHist) return aExactHist.compareTo(bExactHist);
-
-        final aLast = a.providerId == history.providerId ? 0 : 1;
-        final bLast = b.providerId == history.providerId ? 0 : 1;
-        if (aLast != bLast) return aLast.compareTo(bLast);
-      }
-
-      return titleRelevance(a).compareTo(titleRelevance(b));
-    });
+    final activeList = List<ProviderMediaMatch>.from(filtered.relevantMatches);
 
     var initialIdx = 0;
     if (history != null) {
-      final exactIdx = merged.indexWhere(
+      final exactIdx = activeList.indexWhere(
         (m) => m.providerId == history.providerId && m.itemId == history.providerItemId,
       );
-      final providerIdx = merged.indexWhere((m) => m.providerId == history.providerId);
+      final providerIdx = activeList.indexWhere((m) => m.providerId == history.providerId);
       if (exactIdx >= 0) {
         initialIdx = exactIdx;
       } else if (providerIdx >= 0) {
         initialIdx = providerIdx;
       }
     } else if (_media.directProviderId != null) {
-      final dirIdx = merged.indexWhere(
+      final dirIdx = activeList.indexWhere(
         (m) =>
             m.providerId == _media.directProviderId &&
             (_media.directProviderItemId == null || m.itemId == _media.directProviderItemId),
@@ -145,15 +142,53 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
 
     if (!mounted) return;
     setState(() {
-      _matches = merged;
+      _relevantMatches = filtered.relevantMatches;
+      _weakMatches = filtered.weakMatches;
+      _droppedNoiseCount = filtered.droppedNoiseCount;
+      _matches = activeList;
       _selectedMatchIndex = initialIdx;
       _selectedRouteIndex = 0;
       _loadingSources = false;
     });
 
-    if (merged.isNotEmpty) {
+    if (activeList.isNotEmpty) {
       await _ensureMatchDetailLoaded(initialIdx);
     }
+  }
+
+  void _toggleWeakMatches() {
+    final current = (_selectedMatchIndex >= 0 && _selectedMatchIndex < _matches.length)
+        ? _matches[_selectedMatchIndex]
+        : null;
+    final nextShow = !_showWeakMatches;
+    final nextList = nextShow
+        ? <ProviderMediaMatch>[..._relevantMatches, ..._weakMatches]
+        : List<ProviderMediaMatch>.from(_relevantMatches);
+    var nextIdx = 0;
+    if (current != null) {
+      final found = nextList.indexWhere(
+        (m) => m.providerId == current.providerId && m.itemId == current.itemId,
+      );
+      if (found >= 0) nextIdx = found;
+    }
+    setState(() {
+      _showWeakMatches = nextShow;
+      _matches = nextList;
+      _selectedMatchIndex = nextIdx;
+      _selectedRouteIndex = 0;
+    });
+  }
+
+  Future<void> _selectMatch(ProviderMediaMatch target) async {
+    final idx = _matches.indexWhere(
+      (m) => m.providerId == target.providerId && m.itemId == target.itemId,
+    );
+    if (idx < 0) return;
+    setState(() {
+      _selectedMatchIndex = idx;
+      _selectedRouteIndex = 0;
+    });
+    await _ensureMatchDetailLoaded(idx);
   }
 
   Future<void> _ensureMatchDetailLoaded(int index) async {
@@ -176,7 +211,29 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
       final enriched = await provider.getDetail(target).timeout(const Duration(seconds: 12));
       if (!mounted) return;
       final copy = List<ProviderMediaMatch>.from(_matches);
-      copy[index] = enriched;
+      if (index < copy.length &&
+          copy[index].providerId == target.providerId &&
+          copy[index].itemId == target.itemId) {
+        copy[index] = enriched;
+      }
+      // 同步回源列表，切换弱匹配开关时不丢失已加载分集
+      final relIdx = _relevantMatches.indexWhere(
+        (m) => m.providerId == target.providerId && m.itemId == target.itemId,
+      );
+      if (relIdx >= 0) {
+        final nextRel = List<ProviderMediaMatch>.from(_relevantMatches);
+        nextRel[relIdx] = enriched;
+        _relevantMatches = nextRel;
+      } else {
+        final weakIdx = _weakMatches.indexWhere(
+          (m) => m.providerId == target.providerId && m.itemId == target.itemId,
+        );
+        if (weakIdx >= 0) {
+          final nextWeak = List<ProviderMediaMatch>.from(_weakMatches);
+          nextWeak[weakIdx] = enriched;
+          _weakMatches = nextWeak;
+        }
+      }
       setState(() {
         _matches = copy;
         _selectedRouteIndex = 0;
@@ -201,6 +258,22 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
     }
   }
 
+  Future<void> _showAllProvidersPicker(
+    List<ProviderMatchGroup> groups,
+    String? currentProviderId,
+  ) async {
+    final picked = await showDialog<ProviderMatchGroup>(
+      context: context,
+      builder: (_) => _ProviderPickerDialog(
+        groups: groups,
+        selectedProviderId: currentProviderId,
+      ),
+    );
+    if (picked != null && picked.matches.isNotEmpty) {
+      await _selectMatch(picked.matches.first);
+    }
+  }
+
   Future<void> _launchSmartResume(WatchHistoryEntry? history) async {
     if (_matches.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -209,7 +282,6 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
       return;
     }
 
-    // 先加载当前选中源；若当前源无分集，自动顺次尝试加载其他候选源详情（修复 XPath 备用源未加载问题）
     await _ensureMatchDetailLoaded(_selectedMatchIndex);
     if (!mounted) return;
     if (_matches[_selectedMatchIndex].routes.isEmpty) {
@@ -303,11 +375,23 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
         ? selectedMatch.routes[_selectedRouteIndex]
         : null;
 
-    // 统计每个 providerId 返回了几条匹配（多条时显示片名便于区分）
-    final providerCount = <String, int>{};
-    for (final m in _matches) {
-      providerCount[m.providerId] = (providerCount[m.providerId] ?? 0) + 1;
+    final providerGroups = MatchRelevanceFilter.groupByProvider(
+      matches: _matches,
+      query: _searchKeyword,
+      originalTitle: _media.originalTitle,
+    );
+
+    ProviderMatchGroup? selectedGroup;
+    if (selectedMatch != null) {
+      for (final g in providerGroups) {
+        if (g.providerId == selectedMatch.providerId) {
+          selectedGroup = g;
+          break;
+        }
+      }
     }
+
+    final colorScheme = Theme.of(context).colorScheme;
 
     return Scaffold(
       appBar: AppBar(
@@ -388,7 +472,7 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
                             maxLines: 4,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                                  color: colorScheme.onSurfaceVariant,
                                 ),
                           ),
                         ],
@@ -424,26 +508,83 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
 
           const SizedBox(height: 18),
 
-          // 2. 多源聚合标题栏 + 改词重搜按钮
-          Row(
+          // 2. 多源聚合标题栏 + 弱匹配开关 + 全部源弹窗 + 改词重搜
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 6,
             children: <Widget>[
-              Expanded(
-                child: Text(
-                  '聚合播放源（网盘优先 · 当前搜索词：$_searchKeyword）',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    '聚合播放源',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                  ),
+                  if (!_loadingSources && providerGroups.isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(12),
                       ),
-                ),
+                      child: Text(
+                        '${providerGroups.length} 个源 · ${_matches.length} 条',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 10),
+                  Text(
+                    '当前搜索词：$_searchKeyword',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                  ),
+                ],
               ),
-              TextButton.icon(
-                key: const Key('custom_keyword_research_button'),
-                onPressed: _showCustomKeywordDialog,
-                icon: const Icon(Icons.edit_note_rounded, size: 18),
-                label: const Text('改词重搜'),
+              Wrap(
+                spacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  if (_weakMatches.isNotEmpty)
+                    FilterChip(
+                      key: const Key('toggle_weak_matches_chip'),
+                      visualDensity: VisualDensity.compact,
+                      selected: _showWeakMatches,
+                      label: Text(
+                        _showWeakMatches
+                            ? '已含弱匹配 (+${_weakMatches.length})'
+                            : '已隐藏弱匹配 (${_weakMatches.length})',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      onSelected: (_) => _toggleWeakMatches(),
+                    ),
+                  if (providerGroups.length > 5)
+                    TextButton.icon(
+                      key: const Key('open_all_providers_picker_button'),
+                      onPressed: () =>
+                          _showAllProvidersPicker(providerGroups, selectedMatch?.providerId),
+                      icon: const Icon(Icons.grid_view_rounded, size: 17),
+                      label: Text('全部源 (${providerGroups.length})'),
+                    ),
+                  TextButton.icon(
+                    key: const Key('custom_keyword_research_button'),
+                    onPressed: _showCustomKeywordDialog,
+                    icon: const Icon(Icons.edit_note_rounded, size: 18),
+                    label: const Text('改词重搜'),
+                  ),
+                ],
               ),
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
 
           if (_loadingSources)
             const Padding(
@@ -458,7 +599,11 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
                   children: <Widget>[
                     const Icon(Icons.extension_off_outlined, size: 40),
                     const SizedBox(height: 8),
-                    const Text('暂未在已启用的插件或网盘中匹配到片源'),
+                    Text(
+                      _droppedNoiseCount > 0
+                          ? '已自动过滤 $_droppedNoiseCount 条无效噪声结果，暂未匹配到相关片源'
+                          : '暂未在已启用的插件或网盘中匹配到片源',
+                    ),
                     const SizedBox(height: 10),
                     Wrap(
                       spacing: 10,
@@ -482,117 +627,216 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
               ),
             )
           else ...<Widget>[
-            // 播放源切换列表
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: List<Widget>.generate(_matches.length, (i) {
-                final m = _matches[i];
-                final isCloud = m.providerKind == ProviderKind.cloudDrive;
-                final isSelected = i == _selectedMatchIndex;
-                final multiFromSame = (providerCount[m.providerId] ?? 1) > 1;
-                final chipText = multiFromSame
-                    ? '[${m.providerKind.label}] ${m.providerName} · ${m.title}'
-                    : '[${m.providerKind.label}] ${m.providerName}';
+            // 3. 第 1 层：单行横向播放源胶囊条（按播放源分组，绝不刷屏占满高度）
+            SizedBox(
+              height: 44,
+              child: ListView.separated(
+                key: const Key('provider_groups_strip'),
+                scrollDirection: Axis.horizontal,
+                itemCount: providerGroups.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (context, gi) {
+                  final group = providerGroups[gi];
+                  final isCloud = group.providerKind == ProviderKind.cloudDrive;
+                  final isSelected = selectedMatch?.providerId == group.providerId;
+                  final labelText = isCloud
+                      ? '网盘 · ${group.providerName}'
+                      : group.matches.length > 1
+                          ? '${group.providerName} (${group.matches.length})'
+                          : group.providerName;
 
-                return ChoiceChip(
-                  avatar: Icon(
-                    isCloud ? Icons.cloud_done_rounded : Icons.dns_rounded,
-                    size: 16,
-                    color: isCloud ? const Color(0xFF22D3EE) : null,
-                  ),
-                  label: Text(chipText),
-                  selected: isSelected,
-                  onSelected: (_) async {
-                    setState(() {
-                      _selectedMatchIndex = i;
-                      _selectedRouteIndex = 0;
-                    });
-                    await _ensureMatchDetailLoaded(i);
-                  },
-                );
-              }),
-            ),
-            const SizedBox(height: 14),
-
-            if (_loadingRouteDetail)
-              const Padding(
-                padding: EdgeInsets.all(24),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else if (selectedMatch != null && selectedMatch.routes.isNotEmpty) ...<Widget>[
-              // 当前选中匹配源的副标题信息（区分同名剧/年份/备注）
-              if (selectedMatch.remarks.isNotEmpty || selectedMatch.title != _media.title)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Text(
-                    <String>[
-                      '匹配条目：${selectedMatch.title}',
-                      if (selectedMatch.year.isNotEmpty) selectedMatch.year,
-                      if (selectedMatch.remarks.isNotEmpty) selectedMatch.remarks,
-                    ].join(' · '),
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                  ),
-                ),
-
-              // 线路切换
-              Row(
-                children: <Widget>[
-                  const Text('线路：', style: TextStyle(fontWeight: FontWeight.w600)),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: List<Widget>.generate(selectedMatch.routes.length, (ri) {
-                          final r = selectedMatch.routes[ri];
-                          return Padding(
-                            padding: const EdgeInsets.only(right: 8),
-                            child: FilterChip(
-                              label: Text('${r.name} (${r.episodes.length})'),
-                              selected: ri == _selectedRouteIndex,
-                              onSelected: (_) => setState(() => _selectedRouteIndex = ri),
-                            ),
-                          );
-                        }),
+                  return ChoiceChip(
+                    avatar: Icon(
+                      isCloud ? Icons.cloud_done_rounded : Icons.dns_rounded,
+                      size: 16,
+                      color: isCloud ? const Color(0xFF22D3EE) : null,
+                    ),
+                    label: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 200),
+                      child: Text(
+                        labelText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
-                  ),
-                ],
+                    selected: isSelected,
+                    onSelected: (_) => _selectMatch(group.matches.first),
+                  );
+                },
               ),
-              const SizedBox(height: 12),
+            ),
+            const SizedBox(height: 12),
 
-              // 选集网格（高亮历史观看集数）
-              if (selectedRoute != null)
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: selectedRoute.episodes.map((ep) {
-                    final isLastWatched = history != null && history.episodeIndex == ep.index;
-                    return ActionChip(
-                      backgroundColor: isLastWatched
-                          ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.28)
-                          : null,
-                      avatar: isLastWatched
-                          ? Icon(
-                              Icons.history_rounded,
-                              size: 16,
-                              color: Theme.of(context).colorScheme.primary,
-                            )
-                          : null,
-                      label: Text(ep.title),
-                      onPressed: () =>
-                          _launchSpecificEpisode(selectedMatch, selectedRoute, ep, history),
-                    );
-                  }).toList(),
+            // 4. 第 2 层：统一圆角播放源内容卡（同源多版本切换 + 线路 + 选集网格）
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    // 同一个播放源下存在多条相关匹配（如不同季/版）时，以紧凑单行截断胶囊切换
+                    if (selectedGroup != null && selectedGroup.matches.length > 1) ...<Widget>[
+                      Row(
+                        children: <Widget>[
+                          Text(
+                            '匹配版本：',
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: SizedBox(
+                              height: 36,
+                              child: ListView.separated(
+                                scrollDirection: Axis.horizontal,
+                                itemCount: selectedGroup.matches.length,
+                                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                                itemBuilder: (context, mi) {
+                                  final m = selectedGroup!.matches[mi];
+                                  final active = selectedMatch != null &&
+                                      selectedMatch.providerId == m.providerId &&
+                                      selectedMatch.itemId == m.itemId;
+                                  final sub = m.remarks.isNotEmpty
+                                      ? '${m.title} · ${m.remarks}'
+                                      : m.title;
+                                  return Tooltip(
+                                    message: sub,
+                                    child: ChoiceChip(
+                                      visualDensity: VisualDensity.compact,
+                                      selected: active,
+                                      label: ConstrainedBox(
+                                        constraints: const BoxConstraints(maxWidth: 220),
+                                        child: Text(
+                                          sub,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 12.5),
+                                        ),
+                                      ),
+                                      onSelected: (_) => _selectMatch(m),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 20),
+                    ],
+
+                    if (_loadingRouteDetail)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 28),
+                        child: Center(child: CircularProgressIndicator()),
+                      )
+                    else if (selectedMatch != null && selectedMatch.routes.isNotEmpty) ...<Widget>[
+                      // 当前匹配条目元信息（单行省略，防止撑爆排版）
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                <String>[
+                                  selectedMatch.title,
+                                  if (selectedMatch.year.isNotEmpty) selectedMatch.year,
+                                  if (selectedMatch.remarks.isNotEmpty) selectedMatch.remarks,
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                            ),
+                            if (_droppedNoiseCount > 0)
+                              Text(
+                                '已过滤 $_droppedNoiseCount 条无关项',
+                                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                              ),
+                          ],
+                        ),
+                      ),
+
+                      // 线路切换
+                      Row(
+                        children: <Widget>[
+                          const Text('线路：', style: TextStyle(fontWeight: FontWeight.w600)),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children:
+                                    List<Widget>.generate(selectedMatch.routes.length, (ri) {
+                                  final r = selectedMatch.routes[ri];
+                                  return Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: FilterChip(
+                                      visualDensity: VisualDensity.compact,
+                                      label: Text('${r.name} (${r.episodes.length})'),
+                                      selected: ri == _selectedRouteIndex,
+                                      onSelected: (_) =>
+                                          setState(() => _selectedRouteIndex = ri),
+                                    ),
+                                  );
+                                }),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+
+                      // 选集网格（高亮历史观看集数，统一紧凑按钮宽度）
+                      if (selectedRoute != null)
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: selectedRoute.episodes.map((ep) {
+                            final isLastWatched =
+                                history != null && history.episodeIndex == ep.index;
+                            return ActionChip(
+                              backgroundColor: isLastWatched
+                                  ? colorScheme.primary.withValues(alpha: 0.28)
+                                  : null,
+                              avatar: isLastWatched
+                                  ? Icon(
+                                      Icons.history_rounded,
+                                      size: 16,
+                                      color: colorScheme.primary,
+                                    )
+                                  : null,
+                              label: ConstrainedBox(
+                                constraints: const BoxConstraints(minWidth: 44, maxWidth: 160),
+                                child: Text(
+                                  ep.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.center,
+                                ),
+                              ),
+                              onPressed: () =>
+                                  _launchSpecificEpisode(selectedMatch, selectedRoute, ep, history),
+                            );
+                          }).toList(),
+                        ),
+                    ] else
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 20),
+                        child: Center(
+                          child: Text('该源暂未返回有效分集，请切换上方其他播放源或点击「改词重搜」试试'),
+                        ),
+                      ),
+                  ],
                 ),
-            ] else
-              const Padding(
-                padding: EdgeInsets.all(16),
-                child: Text('该源暂未返回分集信息，请切换其他源或点击「改词重搜」试试'),
               ),
+            ),
           ],
         ],
       ),
@@ -603,6 +847,63 @@ class _MediaDetailPageState extends ConsumerState<MediaDetailPage> {
     return Container(
       color: const Color(0xFF1E293B),
       child: const Center(child: Icon(Icons.movie_outlined, size: 36)),
+    );
+  }
+}
+
+/// 多源快速选择弹窗（当命中源超过 5 个时一键整齐浏览切换）
+class _ProviderPickerDialog extends StatelessWidget {
+  const _ProviderPickerDialog({
+    required this.groups,
+    this.selectedProviderId,
+  });
+
+  final List<ProviderMatchGroup> groups;
+  final String? selectedProviderId;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('选择播放源（共 ${groups.length} 个）'),
+      content: SizedBox(
+        width: 480,
+        height: 420,
+        child: ListView.separated(
+          itemCount: groups.length,
+          separatorBuilder: (_, _) => const Divider(height: 1),
+          itemBuilder: (context, index) {
+            final g = groups[index];
+            final isCloud = g.providerKind == ProviderKind.cloudDrive;
+            final isSelected = g.providerId == selectedProviderId;
+            final bestTitle = g.matches.first.title;
+            return ListTile(
+              selected: isSelected,
+              leading: Icon(
+                isCloud ? Icons.cloud_done_rounded : Icons.dns_rounded,
+                color: isCloud ? const Color(0xFF22D3EE) : null,
+              ),
+              title: Text(
+                g.providerName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                '首选匹配：$bestTitle（共 ${g.matches.length} 条）',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: isSelected ? const Icon(Icons.check_rounded) : null,
+              onTap: () => Navigator.of(context).pop(g),
+            );
+          },
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
     );
   }
 }
