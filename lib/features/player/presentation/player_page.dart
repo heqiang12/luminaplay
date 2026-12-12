@@ -12,10 +12,19 @@ import '../../../core/models/media_models.dart';
 import '../../../core/providers/storage_providers.dart';
 import '../../../core/storage/app_settings.dart';
 import '../../../core/utils/formatters.dart';
+import '../../catalog/providers/catalog_providers.dart';
 import '../../history/data/history_repository.dart';
 import '../../plugins/domain/media_provider.dart';
 import '../../plugins/providers/plugin_providers.dart';
+import '../cast/dlna_cast_service.dart';
+import '../cast/local_cast_proxy_server.dart';
 import '../domain/playback_session.dart';
+import 'widgets/dlna_cast_widgets.dart';
+
+/// 全局 DLNA 投屏服务 Provider（支持测试替换）
+final dlnaCastServiceProvider = Provider<DlnaCastService>(
+  (ref) => DlnaCastService(dio: ref.watch(dioProvider)),
+);
 
 /// 跨端视频播放页（Windows + Android）：
 /// - 基于 media_kit (libmpv)，透传自定义 HTTP Headers（防盗链/网盘鉴权）
@@ -59,6 +68,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
 
   // 手势快进临时预览
   double? _dragSeekDeltaSec;
+
+  // DLNA 电视投屏状态与本地中转代理
+  PlayStream? _currentStream;
+  DlnaDevice? _castDevice;
+  LocalCastProxyServer? _castProxy;
+  bool _castProxyMode = false;
+  bool _castIsPlaying = false;
+  String _castStatusText = '正在连接电视...';
+  Duration _castPosition = Duration.zero;
+  Duration _castDuration = Duration.zero;
+  int _castVolume = 50;
+  Timer? _castPollTimer;
 
   static const List<double> _speedOptions = <double>[0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
@@ -241,6 +262,22 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
         );
       } else {
         throw Exception('未找到对应的播放源插件：${_session.currentMatch.providerName}');
+      }
+
+      _currentStream = stream;
+
+      // 若当前处于电视投屏模式，换集/换源直接推送到已连接电视，不再在手机本地出声
+      if (_castDevice != null) {
+        final effectiveProxy = _castProxyMode || LocalCastProxyServer.shouldRecommendProxy(stream);
+        await _pushStreamToTv(
+          _castDevice!,
+          stream: stream,
+          useProxy: effectiveProxy,
+          startPosition: seekMs > 1500 ? Duration(milliseconds: seekMs) : null,
+        );
+        if (!mounted) return;
+        setState(() => _loadingStream = false);
+        return;
       }
 
       await _player.open(
@@ -566,9 +603,259 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
     );
   }
 
+  // ===================== DLNA 电视投屏控制 =====================
+
+  Future<void> _openCastDevicePicker() async {
+    final stream = _currentStream;
+    if (stream == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('请等待当前视频播放地址解析完成后再投屏')),
+        );
+      }
+      return;
+    }
+
+    _hideControlsTimer?.cancel();
+    final recommended = LocalCastProxyServer.shouldRecommendProxy(stream);
+    final selection = await showModalBottomSheet<DlnaCastSelection>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => DlnaDevicePickerSheet(
+        castService: ref.read(dlnaCastServiceProvider),
+        initialUseProxy: _castDevice != null ? _castProxyMode : recommended,
+        proxyRecommended: recommended,
+        connectedDevice: _castDevice,
+      ),
+    );
+    if (selection == null || !mounted) return;
+
+    await _startCasting(selection.device, useProxy: selection.useProxy);
+  }
+
+  Future<void> _startCasting(DlnaDevice device, {required bool useProxy}) async {
+    final stream = _currentStream;
+    if (stream == null) return;
+
+    final startPos = _castDevice != null ? _castPosition : _position;
+    final knownDur = _castDevice != null && _castDuration > Duration.zero
+        ? _castDuration
+        : _duration;
+
+    // 投屏后暂停手机本地播放，避免双端同时出声并省电
+    unawaited(_player.pause());
+    setState(() {
+      _castDevice = device;
+      _castProxyMode = useProxy;
+      _castIsPlaying = false;
+      _castStatusText = '正在推送至电视...';
+      _castPosition = startPos;
+      _castDuration = knownDur;
+    });
+
+    try {
+      await _pushStreamToTv(
+        device,
+        stream: stream,
+        useProxy: useProxy,
+        startPosition: startPos.inSeconds >= 3 ? startPos : null,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('投屏失败：$e')),
+      );
+      await _exitCasting(resumeLocal: true, sendStop: false);
+    }
+  }
+
+  Future<void> _pushStreamToTv(
+    DlnaDevice device, {
+    required PlayStream stream,
+    required bool useProxy,
+    Duration? startPosition,
+  }) async {
+    String castUrl = stream.url;
+    if (useProxy) {
+      _castProxy ??= LocalCastProxyServer();
+      castUrl = await _castProxy!.registerStream(stream);
+    } else {
+      await _castProxy?.stop();
+      _castProxy = null;
+    }
+
+    final title = '${_session.media.title} · ${_session.currentEpisode.title}';
+    await ref.read(dlnaCastServiceProvider).castMedia(
+          device,
+          mediaUrl: castUrl,
+          title: title,
+          startPosition: startPosition,
+        );
+
+    if (!mounted) return;
+    setState(() {
+      _castDevice = device;
+      _castProxyMode = useProxy;
+      _castIsPlaying = true;
+      _castStatusText = '电视正在播放';
+    });
+    _startCastPolling();
+  }
+
+  void _startCastPolling() {
+    _castPollTimer?.cancel();
+    _castPollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      final device = _castDevice;
+      if (device == null || !mounted) return;
+      final svc = ref.read(dlnaCastServiceProvider);
+      try {
+        final posInfo = await svc.getPositionInfo(device);
+        final trInfo = await svc.getTransportInfo(device);
+        if (!mounted || _castDevice == null) return;
+
+        setState(() {
+          if (posInfo != null) {
+            if (posInfo.position > Duration.zero || posInfo.duration > Duration.zero) {
+              _castPosition = posInfo.position;
+            }
+            if (posInfo.duration > Duration.zero) {
+              _castDuration = posInfo.duration;
+            }
+          }
+          if (trInfo != null) {
+            _castIsPlaying = trInfo.isPlaying;
+            if (trInfo.isPlaying) {
+              _castStatusText = '电视正在播放';
+            } else if (trInfo.isPaused) {
+              _castStatusText = '已暂停';
+            } else if (trInfo.isTransitioning) {
+              _castStatusText = '电视缓冲中...';
+            } else if (trInfo.isStopped) {
+              _castStatusText = '播放已停止';
+            }
+          }
+        });
+
+        // 实时同步电视观看进度到星幕观看历史（退屏后也能无缝续播）
+        if (_castPosition.inMilliseconds > 0 && _castDuration.inMilliseconds > 0) {
+          unawaited(
+            _session.onProgressTick(
+              positionMs: _castPosition.inMilliseconds,
+              durationMs: _castDuration.inMilliseconds,
+            ),
+          );
+        }
+      } catch (_) {
+        // 单次轮询网络波动忽略
+      }
+    });
+  }
+
+  Future<void> _toggleCastPlayPause() async {
+    final device = _castDevice;
+    if (device == null) return;
+    final svc = ref.read(dlnaCastServiceProvider);
+    try {
+      if (_castIsPlaying) {
+        await svc.pause(device);
+        if (mounted) {
+          setState(() {
+            _castIsPlaying = false;
+            _castStatusText = '已暂停';
+          });
+        }
+      } else {
+        await svc.play(device);
+        if (mounted) {
+          setState(() {
+            _castIsPlaying = true;
+            _castStatusText = '电视正在播放';
+          });
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('电视控制失败：$e')));
+      }
+    }
+  }
+
+  Future<void> _seekCastTo(Duration target) async {
+    final device = _castDevice;
+    if (device == null) return;
+    final maxMs = _castDuration.inMilliseconds > 0 ? _castDuration.inMilliseconds : (1 << 30);
+    final safe = Duration(milliseconds: target.inMilliseconds.clamp(0, maxMs));
+    setState(() => _castPosition = safe);
+    try {
+      await ref.read(dlnaCastServiceProvider).seek(device, safe);
+      _session.syncPosition(safe.inMilliseconds, durationMs: _castDuration.inMilliseconds);
+      await _session.persistNow();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('拖动电视进度失败：$e')));
+      }
+    }
+  }
+
+  Future<void> _adjustCastVolume(int delta) async {
+    final device = _castDevice;
+    if (device == null || device.renderingControlUrl.isEmpty) return;
+    final next = (_castVolume + delta).clamp(0, 100);
+    setState(() => _castVolume = next);
+    try {
+      await ref.read(dlnaCastServiceProvider).setVolume(device, next);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(milliseconds: 900),
+            content: Text('电视音量已调至 $next%'),
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _exitCasting({bool resumeLocal = true, bool sendStop = true}) async {
+    _castPollTimer?.cancel();
+    _castPollTimer = null;
+    final device = _castDevice;
+    final resumeMs = _castPosition.inMilliseconds;
+
+    if (sendStop && device != null) {
+      try {
+        await ref.read(dlnaCastServiceProvider).stop(device);
+      } catch (_) {}
+    }
+
+    await _castProxy?.stop();
+    _castProxy = null;
+
+    if (!mounted) return;
+    setState(() {
+      _castDevice = null;
+      _castIsPlaying = false;
+      _castStatusText = '';
+    });
+
+    if (resumeLocal && _currentStream != null) {
+      await _player.open(
+        Media(
+          _currentStream!.url,
+          httpHeaders: _currentStream!.headers,
+          start: resumeMs > 1500 ? Duration(milliseconds: resumeMs) : null,
+        ),
+        play: true,
+      );
+      await _player.setRate(_speed);
+      await _player.setVolume(_volume);
+    }
+  }
+
   @override
   void dispose() {
     _hideControlsTimer?.cancel();
+    _castPollTimer?.cancel();
+    unawaited(_castProxy?.stop());
     // 退出前强制安全落盘最后进度（直接写 SQLite + 刷新容器，不依赖已销毁的 ref）
     unawaited(_session.persistNow());
     for (final s in _subscriptions) {
@@ -721,8 +1008,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                 ),
               ),
 
-            // 4. 上下播控叠加层
-            if (_showControls) ...<Widget>[
+            // 4. 上下播控叠加层（仅非投屏状态显示）
+            if (_showControls && _castDevice == null) ...<Widget>[
               // 顶部栏
               Positioned(
                 top: 0,
@@ -771,6 +1058,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                                 ),
                               ],
                             ),
+                          ),
+                          IconButton(
+                            key: const Key('player_cast_button'),
+                            visualDensity: VisualDensity.compact,
+                            tooltip: '投屏到电视 (DLNA)',
+                            icon: Icon(
+                              _castDevice != null
+                                  ? Icons.cast_connected_rounded
+                                  : Icons.cast_rounded,
+                              color: _castDevice != null
+                                  ? const Color(0xFF22D3EE)
+                                  : Colors.white,
+                            ),
+                            onPressed: _openCastDevicePicker,
                           ),
                           IconButton(
                             visualDensity: VisualDensity.compact,
@@ -954,6 +1255,40 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
                 ),
               ),
             ],
+
+            // 5. 电视投屏全屏遥控面板（连接 DLNA 电视时接管控制交互）
+            if (_castDevice != null)
+              Positioned.fill(
+                child: DlnaCastControlOverlay(
+                  device: _castDevice!,
+                  mediaTitle: _session.media.title,
+                  episodeTitle: _session.currentEpisode.title,
+                  providerLabel:
+                      '${_session.currentMatch.providerName} · ${_session.currentRoute.name}',
+                  usingProxy: _castProxyMode,
+                  isPlaying: _castIsPlaying,
+                  statusText: _loadingStream ? '正在切换分集...' : _castStatusText,
+                  position: _castPosition,
+                  duration: _castDuration,
+                  hasNextEpisode: nextEp != null,
+                  onBack: () => Navigator.of(context).pop(),
+                  onPlayPause: _toggleCastPlayPause,
+                  onSeek: _seekCastTo,
+                  onSeekDeltaSeconds: (delta) => _seekCastTo(
+                    _castPosition + Duration(seconds: delta),
+                  ),
+                  onNextEpisode: () {
+                    if (nextEp != null) {
+                      _switchEpisode(_session.currentRoute, nextEp);
+                    }
+                  },
+                  onSwitchDevice: _openCastDevicePicker,
+                  onShowEpisodes: _showEpisodesSheet,
+                  onShowSources: _showSwitchSourceSheet,
+                  onExitCast: () => _exitCasting(resumeLocal: true, sendStop: true),
+                  onVolumeDelta: _adjustCastVolume,
+                ),
+              ),
           ],
         ),
       ),

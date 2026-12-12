@@ -9,7 +9,7 @@ class AppConstants {
   /// 当前客户端版本号（CI 打包时可通过 `--dart-define=APP_VERSION=x.y.z` 自动注入）
   static const String appVersion = String.fromEnvironment(
     'APP_VERSION',
-    defaultValue: '1.1.1',
+    defaultValue: '1.2.0',
   );
 
   /// 官方 GitHub 仓库与最新 Release 检测地址（供 App 内置自动升级使用）
